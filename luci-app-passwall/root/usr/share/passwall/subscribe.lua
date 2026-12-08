@@ -429,10 +429,6 @@ do
 				[".name"] = "default_proxy_tag",
 				remarks = "默认 前置代理"
 			})
-			table.insert(rules, {
-				[".name"] = "ruleset_download_detour",
-				remarks = "规则集下载"
-			})
 
 			if node.default_fallback_nodes then
 				local dfb_cur, dfb_new = {}, {}
@@ -2441,7 +2437,15 @@ local function update_node(manual)
 			local new_dns_mode = (spl_type == "Xray") and "xray" or "sing-box"
 			if uci_get("@global[0]", dns_key) ~= new_dns_mode then
 				uci_set("@global[0]", dns_key, new_dns_mode)
-				uci_set("@global[0]", "v2ray_dns_mode", "tcp")
+				local cur_dm = uci_get("@global[0]", "v2ray_dns_mode")
+				if not cur_dm or cur_dm == "" or (new_dns_mode == "xray" and cur_dm == "http3") then
+					uci_set("@global[0]", "v2ray_dns_mode", "doh")
+				elseif new_dns_mode == "xray" and (cur_dm == "tls" or cur_dm == "quic") then
+					uci_set("@global[0]", "v2ray_dns_mode", "tcp")
+				end
+				if not uci_get("@global[0]", "remote_dns_doh") then
+					uci_set("@global[0]", "remote_dns_doh", "https://1.1.1.1/dns-query")
+				end
 			end
 			log("全局节点未设置，已自动选定【简洁分流】。")
 		else
