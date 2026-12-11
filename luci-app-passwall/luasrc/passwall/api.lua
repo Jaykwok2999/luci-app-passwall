@@ -1383,8 +1383,8 @@ function to_check(arch, app_name)
 	}
 end
 
-function to_download(app_name, url, size, task_id, keep_files)
-	local result = app_name == appname and {code = 0} or check_path(app_name)
+function to_download(app_name, url, size, task_id)
+	local result = check_path(app_name)
 	if result.code ~= 0 then
 		return result
 	end
@@ -1399,7 +1399,7 @@ function to_download(app_name, url, size, task_id, keep_files)
 		return {code = 1, error = i18n.translate("File verification failed.")}
 	end
 
-	if not keep_files then remove("/tmp/" .. app_name .. "_download.*") end
+	remove("/tmp/" .. app_name .. "_download.*")
 
 	local tmp_file
 	if task_id and task_id:match("^[%w_-]+$") then
@@ -1453,12 +1453,7 @@ function to_download_progress(app_name, task_id, total_size)
 
 	total_size = tonumber(total_size) or 0
 	local tmp_file = "/tmp/" .. app_name .. "_download." .. task_id
-	local downloaded
-	if app_name == appname then
-		downloaded = (tonumber((fs.stat(tmp_file .. "1", "size"))) or 0) + (tonumber((fs.stat(tmp_file .. "2", "size"))) or 0)
-	else
-		downloaded = tonumber((fs.stat(tmp_file, "size"))) or 0
-	end
+	local downloaded = tonumber((fs.stat(tmp_file, "size"))) or 0
 	local percent
 	if total_size > 0 then
 		-- The download request has not completed yet, so leave 100% for its success callback.
@@ -1613,74 +1608,6 @@ function get_version()
 	version = (version or ""):match("^%s*(.-)%s*$")
 	-- Normalize APK's -rN release notation while retaining the release number.
 	return (version:gsub("%-r(%d+)$", "-%1"))
-end
-
-function to_check_self()
-	local release = get_api_json(com[appname]:get_url())
-	if type(release) == "table" and #release > 0 then
-		release = release[1]
-	end
-	if type(release) ~= "table" or not release.tag_name then
-		return {code = 1, error = i18n.translate("Get remote version info failed.")}
-	end
-	local local_version  = get_version()
-	-- Keep the release suffix (-1, -2, ...) so package revisions are compared too.
-	local remote_version = release.tag_name:gsub("^v", "")
-	local has_update = compare_versions(local_version, "<", remote_version)
-	local prefix, extension
-	if sys.call("command -v apk >/dev/null 2>&1") == 0 then
-		prefix, extension = "25.12+_", ".apk"
-	else
-		if sys.call("command -v uname >/dev/null 2>&1") ~= 0 then return {code = 1} end
-		local kernel = trim(sys.exec("uname -r 2>/dev/null")):match("^(%d+%.%d+)")
-		if not kernel then return {code = 1} end
-		prefix = compare_versions(kernel, "<", "5.11") and "22.03-_" or "23.05-24.10_"
-		extension = ".ipk"
-	end
-	local main, i18n_package
-	for _, search_prefix in ipairs({prefix, ""}) do
-		for _, asset in ipairs(release.assets or {}) do
-			local name = asset.name or ""
-			if name:find(search_prefix, 1, true) == 1 and name:sub(-#extension) == extension then
-				name = name:sub(#search_prefix + 1)
-				if not main and name:match("^luci%-app%-" .. appname .. "[_%-]%d") then main = asset end
-				if not i18n_package and name:match("^luci%-i18n%-" .. appname .. "%-zh%-cn[_%-]%d") then i18n_package = asset end
-			end
-		end
-		if main and i18n_package then break end
-	end
-	if not main or not i18n_package then
-		return {code = 1, error = i18n.translate("Get remote version info failed.")}
-	end
-	cache_update_digests(appname, {main, i18n_package})
-	return {
-		code = 0, has_update = has_update, local_version = local_version,
-		remote_version = remote_version, html_url = release.html_url,
-		data = main, i18n = i18n_package
-	}
-end
-
-function to_install_self(id, force)
-	if not id or not id:match("^[%w_-]+$") then return {code = 1} end
-	local dir = "/tmp/" .. appname .. "_luci_update." .. id
-	local manager = sys.call("command -v apk >/dev/null 2>&1") == 0 and "apk" or "opkg"
-	local extension = manager == "apk" and ".apk" or ".ipk"
-	local status_dir = "/www/luci-static/resources/" .. appname .. "-update"
-	local status = status_dir .. "/" .. id .. ".json"
-	fs.mkdir(dir)
-	fs.mkdir(status_dir)
-	exec("/bin/mv", {"/tmp/" .. appname .. "_download." .. id .. "1", dir .. "/luci-app-" .. appname .. extension})
-	exec("/bin/mv", {"/tmp/" .. appname .. "_download." .. id .. "2", dir .. "/luci-i18n-" .. appname .. "-zh-cn" .. extension})
-	local script = dir .. "/luci_update.sh"
-	if exec("/bin/cp", {"/usr/share/" .. appname .. "/luci_update.sh", script}) ~= 0 then
-		remove(dir)
-		return {code = 1}
-	end
-	chmod_755(script)
-	fs.writefile(status, '{"installing":true}')
-	sys.call("nohup " .. script .. " " .. dir .. " " .. status .. " " .. manager .. " " ..
-		(force == "1" and "1" or "0") .. " >/dev/null 2>&1 </dev/null &")
-	return {code = 0}
 end
 
 function is_js_luci()
@@ -2117,6 +2044,44 @@ function is_failover_info_node(remarks)
 	return false
 end
 
+function is_high_multiplier_node(remarks)
+	if type(remarks) ~= "string" or remarks == "" then return false end
+	if remarks:find("高倍率", 1, true) then return true end
+	local s = remarks:lower()
+		:gsub("×", "x")
+		:gsub("✕", "x")
+		:gsub("✖", "x")
+		:gsub("＊", "x")
+		:gsub("x86_64", " ")
+		:gsub("x86", " ")
+		:gsub("x64", " ")
+	local padded = " " .. s .. " "
+
+	-- 1. Suffix 'x': 3x, 5.0x, 10x (bounded by non-alphanumeric/dot)
+	for pre, num, post in padded:gmatch("([^%w%.])(%d+%.?%d*)%s*x([^%w%.])") do
+		local v = tonumber(num)
+		if v and v >= 3 and v <= 100 then return true end
+	end
+
+	-- 2. Prefix 'x': x3, x5, x10, x3.5 (bounded by non-alphanumeric/dot)
+	for pre, num, post in padded:gmatch("([^%w%.])x%s*(%d+%.?%d*)([^%w%.])") do
+		local v = tonumber(num)
+		if v and v >= 3 and v <= 100 then return true end
+	end
+
+	-- 3. Chinese '倍' / '倍率': 3倍, 5倍率, 倍率5, 倍率:5
+	for pre, num in padded:gmatch("([^%w%.])(%d+%.?%d*)%s*倍") do
+		local v = tonumber(num)
+		if v and v >= 3 and v <= 100 then return true end
+	end
+	for num in s:gmatch("倍率%s*[:：]?%s*(%d+%.?%d*)") do
+		local v = tonumber(num)
+		if v and v >= 3 and v <= 100 then return true end
+	end
+
+	return false
+end
+
 function is_node_type_available(ntype)
 	if ntype == "sing-box" then
 		return finded_com("sing-box") ~= nil
@@ -2124,14 +2089,12 @@ function is_node_type_available(ntype)
 		return finded_com("xray") ~= nil
 	elseif ntype == "Hysteria2" then
 		return finded_com("hysteria") ~= nil
-	elseif ntype == "SS-Rust" then
-		return is_finded("sslocal")
 	elseif ntype == "SSR" then
 		return is_finded("ssr-local") or is_finded("ssr-redir")
 	elseif ntype == "Naiveproxy" then
 		return is_finded("naive")
 	elseif ntype == "Socks" then
-		return is_finded("ipt2socks")
+		return finded_com("sing-box") ~= nil or finded_com("xray") ~= nil
 	end
 	return false
 end
@@ -2147,6 +2110,7 @@ function get_first_normal_node(exclude_id)
 	end
 	local avail_cache = {}
 	local fallback = nil
+	local high_mult_fallback = nil
 	for _, e in ipairs(get_valid_nodes()) do
 		if e.node_type == "normal" and not exclude_id_lookup[e[".name"]] then
 			local t = e.type or ""
@@ -2158,13 +2122,18 @@ function get_first_normal_node(exclude_id)
 					fallback = e
 				end
 				local addr = trim(e.address or "")
-				if addr ~= "127.0.0.1" and addr ~= "0.0.0.0" and addr ~= "::" and addr ~= "::1" and not is_failover_info_node(e.remarks or "") then
-					return e
+				local rmk = e.remarks or ""
+				if addr ~= "127.0.0.1" and addr ~= "0.0.0.0" and addr ~= "::" and addr ~= "::1" and not is_failover_info_node(rmk) then
+					if not is_high_multiplier_node(rmk) then
+						return e
+					elseif not high_mult_fallback then
+						high_mult_fallback = e
+					end
 				end
 			end
 		end
 	end
-	return fallback
+	return high_mult_fallback or fallback
 end
 
 function resolve_failover_main_node()
@@ -2242,13 +2211,30 @@ function get_failover_backup_nodes_list(main_node)
 			end
 		end
 	else
+		local high_mult_raw = {}
 		for _, e in ipairs(valid_nodes) do
 			if e.node_type == "normal" then
 				local rmk = e.remarks or e.remark or ""
 				if not (exclude_info and is_failover_info_node(rmk)) then
-					raw[#raw + 1] = e.id
+					if exclude_info and is_high_multiplier_node(rmk) then
+						if e.id ~= main_node then
+							high_mult_raw[#high_mult_raw + 1] = e.id
+						end
+					else
+						raw[#raw + 1] = e.id
+					end
 				end
 			end
+		end
+		local has_non_high = false
+		for _, nid in ipairs(raw) do
+			if nid ~= main_node then
+				has_non_high = true
+				break
+			end
+		end
+		if not has_non_high and #high_mult_raw > 0 then
+			raw = high_mult_raw
 		end
 	end
 

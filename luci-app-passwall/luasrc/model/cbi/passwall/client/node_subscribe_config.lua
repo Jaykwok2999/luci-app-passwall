@@ -14,7 +14,6 @@ end
 
 m:appendTemplate("/cbi/nodes_listvalue_com")
 
-local has_ss_rust = api.is_finded("sslocal")
 local has_singbox = api.finded_com("sing-box")
 local has_xray = api.finded_com("xray")
 local has_hysteria2 = api.finded_com("hysteria")
@@ -25,10 +24,6 @@ local vless_type = {}
 local hysteria2_type = {}
 local other_type = {}
 local xray_version = api.get_app_version("xray")
-if has_ss_rust then
-	local s = "shadowsocks-rust"
-	table.insert(ss_type, s)
-end
 if has_singbox then
 	local s = "sing-box"
 	table.insert(trojan_type, s)
@@ -311,7 +306,7 @@ o:value("passwall", "PassWall")
 o:value("v2rayN/9.99", "v2rayN")
 o:value("clash-verge/v2.2.3", "Clash Verge")
 o:value("clash.meta/v9.99.99", "Clash.Meta")
-o:value("sing-box 1.12.0", "sing-box")
+o:value("sing-box 1.14.8", "sing-box")
 o:value("Shadowrocket/9999 CFNetwork/3896.100.1.2.1 Darwin/27.0.0 iPhone19,7", "Shadowrocket")
 o:value("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36 Edg/122.0.0.0", "Edge for Linux")
 o:value("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36 Edg/122.0.0.0", "Edge for Windows")
