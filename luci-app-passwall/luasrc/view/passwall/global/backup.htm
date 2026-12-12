@@ -3,14 +3,13 @@ local map = self.map
 local api = map.api
 -%>
 
-<div class="cbi-section">
+<div class="cbi-section" id="pw_maintain_backup_sec">
 	<h3><%:Backup and Restore%></h3>
 	<div class="cbi-section-descr">
 		<%:Backup or Restore Client and Server Configurations.%>
 		<br>
 		<font color="red"><%:Note: Restoring configurations across different versions may cause compatibility issues.%></font>
 	</div>
-</div>
 
 <div class="cbi-value" id="_backup_div">
 	<label class="cbi-value-title"><%:Create Backup File%></label>
@@ -38,6 +37,27 @@ local api = map.api
 	<div class="cbi-value-field">
 		<input class="btn cbi-button cbi-button-reset" type="button" onclick="do_reset('server')" value="<%:Do Reset%>" />
 	</div>
+</div>
+
+<%
+local hide_menu_label = (translate("Hide in main menu:"):gsub("：$", ""):gsub(":$", ""))
+local show_menu_label = (translate("Show in main menu:"):gsub("：$", ""):gsub(":$", ""))
+-%>
+<div class="cbi-value">
+	<label class="cbi-value-title"><%=hide_menu_label%></label>
+	<div class="cbi-value-field">
+		<input class="btn cbi-button cbi-button-reset" type="button" onclick="pw_hide_menu()" value="<%=hide_menu_label%>" />
+		<span style="margin-left:8px;font-size:0.9em;opacity:0.85;"><%:Browser access:%> <a id="_pw_hide_url" href="#" onclick="pw_hide_menu(); return false;"></a></span>
+	</div>
+</div>
+
+<div class="cbi-value">
+	<label class="cbi-value-title"><%=show_menu_label%></label>
+	<div class="cbi-value-field">
+		<input class="btn cbi-button cbi-button-apply" type="button" onclick="window.location.href = pw_show_url" value="<%=show_menu_label%>" />
+		<span style="margin-left:8px;font-size:0.9em;opacity:0.85;"><%:Browser access:%> <a id="_pw_show_url" href="#"></a></span>
+	</div>
+</div>
 </div>
 
 <div id="upload-modal" class="up-modal" style="display:none;">
@@ -180,7 +200,7 @@ local api = map.api
 	function do_reset(type) {
 		if (type !== "client" && type !== "server") return;
 		const name = type === "client" ? "<%:Client%>".toLowerCase() : "<%:Server%>".toLowerCase();
-		const redirect = type === "client" ? '<%=api.url("log")%>' : '<%=api.url("server")%>';
+		const redirect = type === "client" ? '<%=api.url("settings")%>' : '<%=api.url("server")%>';
 		const message = "<%=translatef("Do you want to restore the %s to default settings?", "%s")%>".replace("%s", name);
 		const confirm_message = "<%=translatef("Are you sure you want to restore the %s to default settings?", "%s")%>".replace("%s", name);
 
@@ -273,7 +293,7 @@ local api = map.api
 					if (type === "server") {
 						window.location.href = '<%=api.url("server")%>';
 					} else {
-						window.location.href = '<%=api.url("log")%>';
+						window.location.href = '<%=api.url("settings")%>';
 					}
 				}
 			}
@@ -282,4 +302,25 @@ local api = map.api
 		reader.readAsArrayBuffer(file);
 	}
 
+
+	var pw_hide_url = window.location.origin + "<%=api.url("hide")%>";
+	var pw_show_url = window.location.origin + "<%=api.url("show")%>";
+
+	function pw_hide_menu() {
+		if (confirm('<%:Are you sure to hide?%>') === true) {
+			window.location.href = pw_hide_url;
+		}
+	}
+
+	(function() {
+		var hideLink = document.getElementById("_pw_hide_url");
+		if (hideLink) {
+			hideLink.textContent = pw_hide_url;
+		}
+		var showLink = document.getElementById("_pw_show_url");
+		if (showLink) {
+			showLink.href = pw_show_url;
+			showLink.textContent = pw_show_url;
+		}
+	})();
 </script>

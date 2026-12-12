@@ -1072,42 +1072,42 @@ function gen_config(var)
 
 	if xray_settings.fragment == "1" then
 		local lengths, delays = {}, {}
-		api.trim(xray_settings.fragment_lengths):gsub("[^,]+", function(w)
+		api.trim(xray_settings.fragment_lengths or ""):gsub("[^,]+", function(w)
 			w = w:gsub("%s+", "")
 			if w ~= "" then lengths[#lengths+1] = w end
 		end)
-		api.trim(xray_settings.fragment_delays):gsub("[^,]+", function(w)
+		api.trim(xray_settings.fragment_delays or ""):gsub("[^,]+", function(w)
 			w = w:gsub("%s+", "")
 			if w ~= "" then delays[#delays+1] = w end
 		end)
 		fragment_table = {
 			type = "fragment",
 			settings = {
-				packets = xray_settings.fragment_packets or "tlshello",
+				packets = (xray_settings.fragment_packets and xray_settings.fragment_packets ~= "") and xray_settings.fragment_packets or "tlshello",
 				lengths = #lengths > 0 and lengths or {"3-5","6-8","10-20"},
 				delays = #delays > 0 and delays or {"10-20"},
-				maxSplit = xray_settings.fragment_maxSplit or "3-6"
+				maxSplit = (xray_settings.fragment_maxSplit and xray_settings.fragment_maxSplit ~= "") and xray_settings.fragment_maxSplit or "3-6"
 			}
 		}
 	end
 
 	if xray_settings.noise == "1" then
-		local noises = {}
-		api.uci_foreach_c("xray_noise_packets", function(n)
-			if n.enabled == "1" then
-				local noise = {
-					rand = (n.type == "rand" and n.packet) and (n.packet:find("-", 1, true) and n.packet or tonumber(n.packet)) or nil,
-					type = (n.type ~= "rand") and n.type or nil,
-					packet = (n.type ~= "rand") and n.packet or nil,
-					delay = n.delay and (n.delay:find("-", 1, true) and n.delay or tonumber(n.delay)) or nil
-				}
-				table.insert(noises, noise)
-			end
-		end)
-		noise_table = #noises > 0 and {
+		local pkt = api.trim(xray_settings.noise_packet or "")
+		if pkt == "" then pkt = "10-30" end
+		local dly = api.trim(xray_settings.noise_delay or "")
+		if dly == "" then dly = "10-20" end
+		noise_table = {
 			type = "noise",
-			settings = { reset = 0, noise = noises }
-		} or nil
+			settings = {
+				reset = 0,
+				noise = {
+					{
+						rand = pkt:find("-", 1, true) and pkt or (tonumber(pkt) or "10-30"),
+						delay = dly:find("-", 1, true) and dly or (tonumber(dly) or "10-20")
+					}
+				}
+			}
+		}
 	end
 
 	if node_id then
@@ -1298,15 +1298,15 @@ function gen_config(var)
 					end
 				end
 			end
+			local max_rtt_sec = math.max(1, tonumber(_node.maxRTT) or 3)
 			if _node.balancingStrategy == "leastLoad" then
 				strategy = {
 					type = _node.balancingStrategy,
 					settings = {
-						expected = _node.expected and tonumber(_node.expected) and tonumber(_node.expected) or 2,
-						maxRTT = "1s",
+						expected = math.max(2, tonumber(_node.expected) or 2),
+						maxRTT = max_rtt_sec .. "s",
 						tolerance = (function(t)
-							t = tonumber(t) or 0
-							if t < 1 then return nil end
+							t = math.max(1, tonumber(t) or 10)
 							if t > 100 then t = 100 end
 							return t / 100
 						end)(_node.tolerance)
@@ -1335,7 +1335,7 @@ function gen_config(var)
 							destination = _node.useCustomProbeUrl and _node.probeUrl or nil,
 							interval = t,
 							sampling = 3,
-							timeout = "5s"
+							timeout = math.max(5, max_rtt_sec + 2) .. "s"
 						}
 					}
 				else

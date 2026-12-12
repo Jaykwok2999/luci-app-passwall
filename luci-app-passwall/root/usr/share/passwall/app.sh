@@ -19,27 +19,16 @@ SINGBOX_BIN=$(first_type $(config_n_get @global_app[0] sing_box_file) sing-box)
 XRAY_BIN=$(first_type $(config_n_get @global_app[0] xray_file) xray)
 
 check_run_environment() {
-	local prefer_nft=$(config_n_get @global_forwarding[0] prefer_nft 1)
 	local dnsmasq_info=$(dnsmasq -v 2>/dev/null)
 	local dnsmasq_ver=$(echo "$dnsmasq_info" | sed -n '1s/.*version \([0-9.]*\).*/\1/p')
 	local has_ipt=0; { command -v iptables-legacy || command -v iptables; } >/dev/null && has_ipt=1
 	local has_ipset=$(command -v ipset >/dev/null && echo 1 || echo 0)
 	local has_fw4=$(command -v fw4 >/dev/null && echo 1 || echo 0)
 	local has_nft=$(command -v nft >/dev/null && echo 1 || echo 0)
-	if [ "$prefer_nft" = "1" ]; then
-		if [ "$has_fw4" -eq 1 ] && [ "$has_nft" -eq 1 ]; then
-			USE_TABLES="nftables"
-		elif [ "$has_ipset" -eq 1 ] && [ "$has_ipt" -eq 1 ]; then
-			echolog "警告：nftables (fw4) 应用环境不完整，切换至 iptables。(has_fw4:$has_fw4/has_nft:$has_nft)"
-			USE_TABLES="iptables"
-		fi
-	else
-		if [ "$has_ipset" -eq 1 ] && [ "$has_ipt" -eq 1 ]; then
-			USE_TABLES="iptables"
-		elif [ "$has_fw4" -eq 1 ] && [ "$has_nft" -eq 1 ]; then
-			echolog "警告：iptables (fw3) 应用环境不完整，切换至 nftables。(has_ipt:$has_ipt/has_ipset:$has_ipset)"
-			USE_TABLES="nftables"
-		fi
+	if [ "$has_fw4" -eq 1 ] && [ "$has_nft" -eq 1 ]; then
+		USE_TABLES="nftables"
+	elif [ "$has_ipset" -eq 1 ] && [ "$has_ipt" -eq 1 ]; then
+		USE_TABLES="iptables"
 	fi
 
 	if [ -n "$USE_TABLES" ]; then
@@ -586,7 +575,7 @@ start_global() {
 			server_host="127.0.0.1"
 			if [ "$NODE" = "socks_failover" ]; then
 				local fo_main=$(get_cache_var "FAILOVER_MAIN_NODE")
-				remarks="故障转移托管($(config_n_get "$fo_main" remarks) / 端口:$port)"
+				remarks="智能优选托管($(config_n_get "$fo_main" remarks) / 端口:$port)"
 			else
 				remarks="Socks 配置($port 端口)"
 			fi
@@ -776,6 +765,10 @@ start_global() {
 		}
 
 		[ "${DNS_MODE}" = "xray" ] && {
+			case "$v2ray_dns_mode" in
+				http3) v2ray_dns_mode="doh" ;;
+				tls|quic) v2ray_dns_mode="tcp" ;;
+			esac
 			NO_PLUGIN_DNS=1
 			_args="${_args} remote_dns_query_strategy=${REMOTE_DNS_QUERY_STRATEGY}"
 			local _remote_dns_client_ip=$(config_n_get @global[0] remote_dns_client_ip)
@@ -913,7 +906,7 @@ start_socks() {
 				local port=$(config_n_get $id port)
 				local config_file="${id}.json"
 				local log_file="${id}.log"
-				local log=$(config_n_get $id log 1)
+				local log=$(config_n_get $id log 0)
 				[ "$log" = "0" ] && log_file=""
 				local http_port=$(config_n_get $id http_port 0)
 				local http_config_file="${id}_http.json"
@@ -955,11 +948,18 @@ start_failover() {
 		target_mode="global"
 	fi
 
+	local fo_strategy=$(config_n_get @global[0] failover_strategy optimal)
+	local orig_main_node="$main_node"
+	if [ "$fo_strategy" = "optimal" ]; then
+		local seed_node=$(lua_api "resolve_smart_seed_node(\"${main_node}\")")
+		[ -n "$seed_node" ] && [ "$seed_node" != "nil" ] && main_node="$seed_node"
+	fi
 	set_cache_var "FAILOVER_MAIN_NODE" "$main_node"
 	local b_nodes=$(lua_api "get_socks_backup_nodes(\"socks_failover\")")
-	if [ -z "$b_nodes" ]; then
+	local b_cnt=$(printf "%s\n" "$b_nodes" | wc -w)
+	if [ -z "$b_nodes" ] || { [ "$fo_strategy" = "optimal" ] && [ "$b_cnt" -le 1 ] && [ "$b_nodes" = "$orig_main_node" ]; }; then
 		del_cache_var "FAILOVER_MAIN_NODE"
-		echolog "故障转移：未找到可用的后备候选节点，跳过故障转移守护。"
+		echolog "智能优选：候选节点池无可切换节点，跳过智能优选守护。"
 		return
 	fi
 
@@ -975,7 +975,9 @@ start_failover() {
 
 	local log_file="socks_failover.log"
 	[ "$(config_n_get @global[0] log_node 0)" = "0" ] && log_file=""
-	echolog "启动故障转移守护：主节点 [$(config_n_get "$main_node" remarks)]，本地托管端口：$fo_port"
+	local strat_txt="主备容灾"
+	[ "$fo_strategy" = "optimal" ] && strat_txt="延迟优选 + 故障自愈"
+	echolog "启动智能优选守护（${strat_txt}）：初始节点 [$(config_n_get "$main_node" remarks)]，本地托管端口：$fo_port"
 	NO_REC_PROCESS=1 $APP_PATH/app.sh run_socks flag=socks_failover node=$main_node bind=127.0.0.1 socks_port=$fo_port config_file=socks_failover.json log_file=$log_file
 	set_cache_var "socks_failover" "$main_node"
 	$APP_PATH/socks_auto_switch.sh socks_failover > /dev/null 2>&1 &
@@ -983,38 +985,52 @@ start_failover() {
 }
 
 socks_node_switch() {
-	local flag new_node
+	local flag new_node manual
 	eval_set_val "$@"
 	[ -n "$flag" ] && [ -n "$new_node" ] && {
-		local suffix filename
-		busybox pgrep -af "$TMP_BIN_PATH" | awk -v P1="${flag}" 'BEGIN{IGNORECASE=1}$0~P1 && !/acl\/|acl_/{print $1}' | xargs kill -9 >/dev/null 2>&1
-		for suffix in "" "+http" "_http"; do
-			rm -rf "$TMP_PATH/${flag}${suffix}"*
-		done
+		(
+			exec 7>"${LOCK_PATH}/${CONFIG}_socks_switch_${flag}.lock"
+			flock -x -w 20 7 || exit 1
+			local suffix filename waited=0
+			busybox pgrep -af "$TMP_BIN_PATH" | awk -v P1="${flag}" 'BEGIN{IGNORECASE=1}$0~P1 && !/acl\/|acl_/{print $1}' | xargs -r kill -9 >/dev/null 2>&1
+			for suffix in "" "+http" "_http"; do
+				rm -rf "$TMP_PATH/${flag}${suffix}"*
+			done
 
-		for filename in $(ls ${TMP_SCRIPT_FUNC_PATH}); do
-			grep -q "${flag}" "${TMP_SCRIPT_FUNC_PATH}/${filename}" && \
-				rm -f "${TMP_SCRIPT_FUNC_PATH}/${filename}" "${TMP_PATH}/script_rstats/${filename}.count"
-		done
-		local bind_local=$(config_n_get $flag bind_local 0)
-		local bind="0.0.0.0"
-		[ "$bind_local" = "1" ] && bind="127.0.0.1"
-		local port=$(config_n_get $flag port)
-		local config_file="${flag}.json"
-		local log_file="${flag}.log"
-		local log=$(config_n_get $flag log 1)
-		[ "$log" = "0" ] && log_file=""
-		local http_port=$(config_n_get $flag http_port 0)
-		local http_config_file="${flag}_http.json"
-		LOG_FILE="/dev/null"
-		run_socks flag=$flag node=$new_node bind=$bind socks_port=$port config_file=$config_file http_port=$http_port http_config_file=$http_config_file log_file=$log_file
-		local _use_tables=$(get_cache_var "USE_TABLES")
-		[ -n "$_use_tables" ] && [ -s "$TMP_PATH/direct_node_list" ] && $APP_PATH/${_use_tables}.sh filter_direct_node_list >/dev/null 2>&1 &
-		sleep 2s
-		[ "$(check_port_exists "$port" tcp)" = "0" ] && return 1
-		set_cache_var "${flag}" "$new_node"
-		return 0
+			for filename in $(ls ${TMP_SCRIPT_FUNC_PATH} 2>/dev/null); do
+				grep -q "${flag}" "${TMP_SCRIPT_FUNC_PATH}/${filename}" 2>/dev/null && \
+					rm -f "${TMP_SCRIPT_FUNC_PATH}/${filename}" "${TMP_PATH}/script_rstats/${filename}.count"
+			done
+			local bind_local=$(config_n_get $flag bind_local 0)
+			local bind="0.0.0.0"
+			[ "$bind_local" = "1" ] && bind="127.0.0.1"
+			local port=$(config_n_get $flag port)
+			local config_file="${flag}.json"
+			local log_file="${flag}.log"
+			local log=$(config_n_get $flag log 1)
+			[ "$log" = "0" ] && log_file=""
+			local http_port=$(config_n_get $flag http_port 0)
+			local http_config_file="${flag}_http.json"
+			LOG_FILE="/dev/null"
+			run_socks flag=$flag node=$new_node bind=$bind socks_port=$port config_file=$config_file http_port=$http_port http_config_file=$http_config_file log_file=$log_file 7>&-
+			if [ -s "$TMP_PATH/direct_node_list" ]; then
+				awk '!seen[$0]++' "$TMP_PATH/direct_node_list" > "$TMP_PATH/direct_node_list.tmp" 2>/dev/null && mv -f "$TMP_PATH/direct_node_list.tmp" "$TMP_PATH/direct_node_list"
+				local _use_tables=$(get_cache_var "USE_TABLES")
+				[ -n "$_use_tables" ] && $APP_PATH/${_use_tables}.sh filter_direct_node_list >/dev/null 2>&1 7>&- &
+			fi
+			while [ "$waited" -lt 10 ]; do
+				[ "$(check_port_exists "$port" tcp)" != "0" ] && break
+				sleep 0.25 2>/dev/null || sleep 1
+				waited=$((waited + 1))
+			done
+			[ "$(check_port_exists "$port" tcp)" = "0" ] && exit 1
+			set_cache_var "${flag}" "$new_node"
+			[ "$manual" = "1" ] && date +%s > "${TMP_PATH}/socks_auto_switch_${flag}.manual_ts" 2>/dev/null
+			exit 0
+		)
+		return $?
 	}
+	return 1
 }
 
 clean_crontab() {
@@ -1085,11 +1101,7 @@ start_crontab() {
 		echolog "$logmsg"
 	}
 
-	# ===== stop/start/restart =====
-	add_service_cron "$(config_n_get @global_delay[0] stop_week_mode)" "$(config_n_get @global_delay[0] stop_time_mode)" "stop" "配置定时任务：自动关闭服务。"
-
-	add_service_cron "$(config_n_get @global_delay[0] start_week_mode)" "$(config_n_get @global_delay[0] start_time_mode)" "start" "配置定时任务：自动开启服务。"
-
+	# ===== restart =====
 	add_service_cron "$(config_n_get @global_delay[0] restart_week_mode)" "$(config_n_get @global_delay[0] restart_time_mode)" "restart" "配置定时任务：自动重启服务。"
 
 	# ===== rule update =====
@@ -1315,6 +1327,10 @@ start_dns() {
 			local _remote_dns_client_ip=$(config_n_get @global[0] remote_dns_client_ip)
 			[ -n "${_remote_dns_client_ip}" ] && _args="${_args} remote_dns_client_ip=${_remote_dns_client_ip}"
 			local v2ray_dns_mode=$(config_n_get @global[0] v2ray_dns_mode doh)
+			case "$v2ray_dns_mode" in
+				http3) v2ray_dns_mode="doh" ;;
+				tls|quic) v2ray_dns_mode="tcp" ;;
+			esac
 			_args="${_args} dns_listen_port=${NEXT_DNS_LISTEN_PORT}"
 			_args="${_args} remote_dns_protocol=${v2ray_dns_mode}"
 			case "$v2ray_dns_mode" in
@@ -1345,6 +1361,9 @@ start_dns() {
 		TCP_PROXY_DNS=1
 		local china_ng_listen_port=${NEXT_DNS_LISTEN_PORT}
 		local china_ng_trust_dns="tcp://${REMOTE_DNS}"
+		if [ "$SIMPLE_DNS_PASSTHROUGH" = "1" ] || [ -z "$(first_type chinadns-ng)" ]; then
+			TUN_DNS=${REMOTE_DNS}
+		fi
 	;;
 	esac
 
@@ -1496,8 +1515,19 @@ acl_app() {
 			[ -n "${source_list}" ] && printf "%b\n" "${source_list}" | sed '/^$/d' > ${acl_path}/source_list
 
 			use_global_config=${use_global_config:-0}
+			if [ -z "$mode" ]; then
+				if [ "${use_global_config}" = "1" ] || [ -n "${node}" ]; then
+					mode="1"
+				else
+					mode="0"
+				fi
+			fi
 			[ "${use_global_config}" = "1" ] && {
 				node="default"
+			}
+			[ "$mode" = "0" ] && {
+				tcp_no_redir_ports="1:65535"
+				udp_no_redir_ports="1:65535"
 			}
 			tcp_no_redir_ports=${tcp_no_redir_ports:-${TCP_NO_REDIR_PORTS}}
 			udp_no_redir_ports=${udp_no_redir_ports:-${UDP_NO_REDIR_PORTS}}
@@ -1520,7 +1550,9 @@ acl_app() {
 					[ "$PROXY_IPV6" = "1" ] && filter_proxy_ipv6=0 || filter_proxy_ipv6=1
 				fi
 				simple_dns_passthrough=0
+				_auto_acl_dns=0
 				if [ -z "$dns_mode" ] || [ "$dns_mode" = "dns2socks" ]; then
+					_auto_acl_dns=1
 					if [ -n "$SINGBOX_BIN" ]; then
 						dns_mode="sing-box"
 					elif [ -n "$XRAY_BIN" ]; then
@@ -1529,15 +1561,21 @@ acl_app() {
 						dns_mode="tcp"
 					fi
 				fi
-				v2ray_dns_mode=${v2ray_dns_mode:-doh}
-				remote_dns=$(normalize_dns "${remote_dns:-1.1.1.1}")
+				v2ray_dns_mode=${v2ray_dns_mode:-$(config_n_get @global[0] v2ray_dns_mode 'doh')}
+				remote_dns=$(normalize_dns "${remote_dns:-$(config_n_get @global[0] remote_dns '1.1.1.1')}")
+				remote_dns_doh="${remote_dns_doh:-$(config_n_get @global[0] remote_dns_doh 'https://1.1.1.1/dns-query')}"
 			fi
 
 			[ -n "$node" ] && {
 				local GLOBAL_NODE=$(get_cache_var "ACL_GLOBAL_node")
+				local GLOBAL_redir_port=""
 				[ -n "${GLOBAL_NODE}" ] && {
-					local GLOBAL_redir_port=$(get_cache_var "ACL_GLOBAL_redir_port")
-					[ "$node" = "${GLOBAL_NODE}" ] && node="default"
+					GLOBAL_redir_port=$(get_cache_var "ACL_GLOBAL_redir_port")
+					if [ "$node" = "${GLOBAL_NODE}" ]; then
+						if [ "$(config_n_get $node protocol)" = "_shunt" ] || { 							[ "${use_direct_list}" = "${USE_DIRECT_LIST}" ] && 							[ "${use_proxy_list}" = "${USE_PROXY_LIST}" ] && 							[ "${use_block_list}" = "${USE_BLOCK_LIST}" ] && 							[ "${use_gfw_list}" = "${USE_GFW_LIST}" ] && 							[ "${chn_list}" = "${CHN_LIST}" ] && 							[ "${tcp_proxy_mode}" = "${TCP_PROXY_MODE}" ] && 							[ "${udp_proxy_mode}" = "${UDP_PROXY_MODE}" ] && 							[ "${remote_fakedns:-0}" = "$(config_n_get @global[0] remote_fakedns 0)" ]; }; then
+							node="default"
+						fi
+					fi
 				}
 				if [ "$node" = "default" ]; then
 					if [ -n "${GLOBAL_NODE}" ]; then
@@ -1578,7 +1616,7 @@ acl_app() {
 							udp_proxy_mode="proxy"
 							simple_dns_passthrough=1
 						}
-						([ "$type" = "sing-box" ] || [ "$type" = "xray" ]) && [ "$protocol" = "_shunt" ] && [ "$type" != "$dns_mode" ] && {
+						([ "$type" = "sing-box" ] || [ "$type" = "xray" ]) && { [ "$protocol" = "_shunt" ] || [ "$_auto_acl_dns" = "1" ]; } && [ "$type" != "$dns_mode" ] && {
 							dns_mode=$type
 							[ "$type" = "xray" ] && {
 								case "$v2ray_dns_mode" in
@@ -1750,9 +1788,9 @@ acl_app() {
 				fi
 				[ "${use_fakedns}" = "1" ] && set_cache_var "ACL_${sid}_fakedns" "1"
 			}
-			unset enabled sid remarks sources interface tcp_no_redir_ports udp_no_redir_ports tcp_proxy_drop_ports udp_proxy_drop_ports use_global_config node use_direct_list use_proxy_list use_block_list use_gfw_list chn_list tcp_proxy_mode udp_proxy_mode filter_proxy_ipv6 dns_mode remote_dns v2ray_dns_mode remote_dns_doh remote_dns_client_ip
+			unset enabled sid mode remarks sources interface tcp_no_redir_ports udp_no_redir_ports tcp_proxy_drop_ports udp_proxy_drop_ports use_global_config node use_direct_list use_proxy_list use_block_list use_gfw_list chn_list tcp_proxy_mode udp_proxy_mode filter_proxy_ipv6 dns_mode remote_dns v2ray_dns_mode remote_dns_doh remote_dns_client_ip
 			unset _ip _mac _iprange _ipset _ip_or_mac source_list node_port config_file _extra_param dns_cache_key log loglevel log_chinadns_ng
-			unset _china_ng_listen _chinadns_local_dns _direct_dns_mode chinadns_ng_default_tag remote_fakedns force_https_soa use_fakedns remote_rewrite_ttl simple_dns_passthrough
+			unset _china_ng_listen _chinadns_local_dns _direct_dns_mode chinadns_ng_default_tag remote_fakedns force_https_soa use_fakedns remote_rewrite_ttl simple_dns_passthrough _auto_acl_dns
 		done
 		unset socks_port redir_port dns_port dnsmasq_port chinadns_port
 		[ -n "${has_enabled}" ] || {
@@ -2023,13 +2061,17 @@ get_config() {
 	set_cache_var ENABLED_DEFAULT_ACL $ENABLED_DEFAULT_ACL
 	set_cache_var ENABLED_ACLS $ENABLED_ACLS
 
-	TCP_PROXY_WAY=$(config_n_get @global_forwarding[0] tcp_proxy_way redirect)
 	PROXY_IPV6=$(config_n_get @global_forwarding[0] ipv6_tproxy 0)
+	if [ "$PROXY_IPV6" = "1" ]; then
+		TCP_PROXY_WAY="tproxy"
+	else
+		TCP_PROXY_WAY="redirect"
+	fi
 	TCP_REDIR_PORTS=$(config_n_get @global_forwarding[0] tcp_redir_ports '80,443')
 	UDP_REDIR_PORTS=$(config_n_get @global_forwarding[0] udp_redir_ports '1:65535')
 	TCP_NO_REDIR_PORTS=$(config_n_get @global_forwarding[0] tcp_no_redir_ports 'disable')
 	UDP_NO_REDIR_PORTS=$(config_n_get @global_forwarding[0] udp_no_redir_ports 'disable')
-	TCP_PROXY_DROP_PORTS=$(config_n_get @global_forwarding[0] tcp_proxy_drop_ports 'disable')
+	TCP_PROXY_DROP_PORTS="disable"
 	UDP_PROXY_DROP_PORTS=$(config_n_get @global_forwarding[0] udp_proxy_drop_ports '443')
 	GLOBAL_CORE_DROP_PORTS=0
 	USE_DIRECT_LIST=$(config_n_get @global[0] use_direct_list 1)
@@ -2049,7 +2091,23 @@ get_config() {
 	CLIENT_PROXY=$(config_n_get @global[0] client_proxy 1)
 	SIMPLE_DNS_PASSTHROUGH=0
 	DNS_MODE=$(config_n_get @global[0] dns_mode sing-box)
-	if [ "$DNS_MODE" = "dns2socks" ] || { [ "$DNS_MODE" = "sing-box" ] && [ -z "$SINGBOX_BIN" ]; } || { [ "$DNS_MODE" = "xray" ] && [ -z "$XRAY_BIN" ]; }; then
+	DNS_MODE_AUTO=$(config_n_get @global[0] dns_mode_auto 1)
+	if [ "$DNS_MODE_AUTO" != "0" ] && [ "$DNS_MODE" != "tcp" ] && [ "$DNS_MODE" != "udp" ]; then
+		local _dns_ref_node="$NODE"
+		[ "$(config_get_type "$_dns_ref_node")" = "socks" ] && _dns_ref_node=$(config_n_get "$_dns_ref_node" node)
+		local _dns_ref_type=$(echo $(config_n_get "$_dns_ref_node" type) | tr 'A-Z' 'a-z')
+		if [ "$_dns_ref_type" = "xray" ] && [ -n "$XRAY_BIN" ]; then
+			DNS_MODE="xray"
+		elif [ "$_dns_ref_type" = "sing-box" ] && [ -n "$SINGBOX_BIN" ]; then
+			DNS_MODE="sing-box"
+		elif [ -n "$SINGBOX_BIN" ]; then
+			DNS_MODE="sing-box"
+		elif [ -n "$XRAY_BIN" ]; then
+			DNS_MODE="xray"
+		else
+			DNS_MODE="tcp"
+		fi
+	elif [ "$DNS_MODE" = "dns2socks" ] || { [ "$DNS_MODE" = "sing-box" ] && [ -z "$SINGBOX_BIN" ]; } || { [ "$DNS_MODE" = "xray" ] && [ -z "$XRAY_BIN" ]; }; then
 		if [ -n "$SINGBOX_BIN" ]; then
 			DNS_MODE="sing-box"
 		elif [ -n "$XRAY_BIN" ]; then

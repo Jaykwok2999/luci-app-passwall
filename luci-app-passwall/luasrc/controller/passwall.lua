@@ -13,6 +13,7 @@ local util = require "luci.util"
 local i18n = require "luci.i18n"
 local jsonStringify = luci.jsonc.stringify
 local jsonParse = luci.jsonc.parse
+local probe_sub_rule_lock
 
 function index()
 	if not nixio.fs.access("/etc/config/passwall") then
@@ -38,26 +39,31 @@ function index()
 	e.acl_depends = { "luci-app-passwall" }
 	--[[ Client ]]
 	entry({"admin", "services", appname, "settings"}, cbi(appname .. "/client/global"), _("Basic Settings"), 1).dependent = true
-	entry({"admin", "services", appname, "node_list"}, cbi(appname .. "/client/node_list"), _("Node List"), 2).dependent = true
-	entry({"admin", "services", appname, "node_subscribe"}, cbi(appname .. "/client/node_subscribe"), _("Node Subscribe"), 3).dependent = true
+	entry({"admin", "services", appname, "node_list"}, cbi(appname .. "/client/node_list"), _("Node Manage"), 2).dependent = true
+	entry({"admin", "services", appname, "node_subscribe"}, call("redirect_to_node_subscribe")).leaf = true
 	if api.is_finded("sing-box") or api.is_finded("xray") then
-		entry({"admin", "services", appname, "simple_shunt"}, cbi(appname .. "/client/simple_shunt"), _("Simple Shunt"), 4).dependent = true
+		entry({"admin", "services", appname, "simple_shunt"}, cbi(appname .. "/client/simple_shunt"), _("Simple Shunt"), 3).dependent = true
 	end
-	entry({"admin", "services", appname, "other"}, cbi(appname .. "/client/other"), _("Other Settings"), 92).leaf = true
-	entry({"admin", "services", appname, "app_update"}, cbi(appname .. "/client/app_update"), _("App Update"), 95).leaf = true
-	entry({"admin", "services", appname, "rule"}, cbi(appname .. "/client/rule"), _("Rule Manage"), 96).leaf = true
-	entry({"admin", "services", appname, "rule_list"}, cbi(appname .. "/client/rule_list", {autoapply = true}), _("Rule List"), 97).leaf = true
+	entry({"admin", "services", appname, "failover"}, cbi(appname .. "/client/failover"), _("Smart Optimal"), 4).leaf = true
+	entry({"admin", "services", appname, "rule"}, cbi(appname .. "/client/rule"), _("Rule Manage"), 5).leaf = true
+	entry({"admin", "services", appname, "other"}, cbi(appname .. "/client/other"), _("Other Settings"), 6).leaf = true
+	entry({"admin", "services", appname, "acl"}, call("redirect_to_acl")).leaf = true
+	entry({"admin", "services", appname, "app_update"}, call("redirect_to_maintain")).leaf = true
+	entry({"admin", "services", appname, "rule_list"}, call("redirect_to_rule")).leaf = true
 	entry({"admin", "services", appname, "node_subscribe_config"}, cbi(appname .. "/client/node_subscribe_config")).leaf = true
 	entry({"admin", "services", appname, "node_config"}, cbi(appname .. "/client/node_config")).leaf = true
 	entry({"admin", "services", appname, "shunt_rules"}, cbi(appname .. "/client/shunt_rules")).leaf = true
 	entry({"admin", "services", appname, "simple_shunt_rules"}, cbi(appname .. "/client/simple_shunt_rules")).leaf = true
 	entry({"admin", "services", appname, "socks_config"}, cbi(appname .. "/client/socks_config")).leaf = true
-	entry({"admin", "services", appname, "acl"}, cbi(appname .. "/client/acl"), _("Access control"), 98).leaf = true
 	entry({"admin", "services", appname, "acl_config"}, cbi(appname .. "/client/acl_config")).leaf = true
-	entry({"admin", "services", appname, "log"}, template(appname .. "/log/log"), _("Runtime Logs"), 999).leaf = true
 
-	--[[ Server ]]
-	entry({"admin", "services", appname, "server"}, cbi(appname .. "/server/index"), _("Server-Side"), 99).leaf = true
+	--[[ Server (auto-consolidated unless enabled or pinned) ]]
+	if api.uci_get_s("global", "enable") == "1" or api.uci_get_c("@global_other[0]", "show_server_menu") == "1" then
+		entry({"admin", "services", appname, "server"}, cbi(appname .. "/server/index"), _("Server-Side"), 7).leaf = true
+	else
+		entry({"admin", "services", appname, "server"}, cbi(appname .. "/server/index")).leaf = true
+	end
+	entry({"admin", "services", appname, "log"}, template(appname .. "/log/log"), _("Runtime Logs"), 8).leaf = true
 	entry({"admin", "services", appname, "server_config"}, cbi(appname .. "/server/server_config")).leaf = true
 	entry({"admin", "services", appname, "server_user_config"}, cbi(appname .. "/server/user_config")).leaf = true
 
@@ -68,8 +74,6 @@ function index()
 	entry({"admin", "services", appname, "server_get_log"}, call("server_get_log")).leaf = true
 	entry({"admin", "services", appname, "server_clear_log"}, call("server_clear_log")).leaf = true
 	entry({"admin", "services", appname, "link_add_node"}, call("link_add_node")).leaf = true
-	entry({"admin", "services", appname, "socks_autoswitch_add_node"}, call("socks_autoswitch_add_node")).leaf = true
-	entry({"admin", "services", appname, "socks_autoswitch_remove_node"}, call("socks_autoswitch_remove_node")).leaf = true
 	entry({"admin", "services", appname, "failover_status"}, call("failover_status")).leaf = true
 	entry({"admin", "services", appname, "failover_action"}, call("failover_action")).leaf = true
 	entry({"admin", "services", appname, "gen_client_config"}, call("gen_client_config")).leaf = true
@@ -99,6 +103,7 @@ function index()
 	entry({"admin", "services", appname, "subscribe_del_all"}, call("subscribe_del_all")).leaf = true
 	entry({"admin", "services", appname, "subscribe_manual"}, call("subscribe_manual")).leaf = true
 	entry({"admin", "services", appname, "subscribe_manual_all"}, call("subscribe_manual_all")).leaf = true
+	entry({"admin", "services", appname, "subscribe_status"}, call("subscribe_status")).leaf = true
 	entry({"admin", "services", appname, "flush_set"}, call("flush_set")).leaf = true
 	entry({"admin", "services", appname, "get_shunt_rules"}, call("get_shunt_rules")).leaf = true
 	entry({"admin", "services", appname, "add_shunt_rule"}, call("add_shunt_rule")).leaf = true
@@ -108,8 +113,9 @@ function index()
 	entry({"admin", "services", appname, "quick_toggle"}, call("quick_toggle")).leaf = true
 	entry({"admin", "services", appname, "quick_setup"}, call("quick_setup")).leaf = true
 
-	--[[rule_list]]
-	entry({"admin", "services", appname, "read_rulelist"}, call("read_rulelist")).leaf = true
+	entry({"admin", "services", appname, "rule_update_status"}, call("rule_update_status")).leaf = true
+	entry({"admin", "services", appname, "log_center_data"}, call("log_center_data")).leaf = true
+	entry({"admin", "services", appname, "log_center_toggle"}, call("log_center_toggle")).leaf = true
 
 	--[[Components update]]
 	local coms = require "luci.passwall.com"
@@ -184,45 +190,6 @@ function link_add_node()
 	end
 end
 
-function socks_autoswitch_add_node()
-	local id = http.formvalue("id")
-	local key = http.formvalue("key")
-	if id and id ~= "" and key and key ~= "" then
-		uci_set(id, "enable_autoswitch", "1")
-		local new_list = uci_get(id, "autoswitch_backup_node") or {}
-		for i = #new_list, 1, -1 do
-			if (uci_get(new_list[i], "remarks") or ""):find(key, 1, true) then
-				table.remove(new_list, i)
-			end
-		end
-		for k, e in ipairs(api.get_valid_nodes()) do
-			if e.node_type == "normal" and e["remark"]:find(key, 1, true) then
-				table.insert(new_list, e.id)
-			end
-		end
-		uci_set(id, "autoswitch_backup_node", new_list)
-		uci_save()
-	end
-	http.redirect(api.url("socks_config", id))
-end
-
-function socks_autoswitch_remove_node()
-	local id = http.formvalue("id")
-	local key = http.formvalue("key")
-	if id and id ~= "" and key and key ~= "" then
-		uci_set(id, "enable_autoswitch", "1")
-		local new_list = uci_get(id, "autoswitch_backup_node") or {}
-		for i = #new_list, 1, -1 do
-			if (uci_get(new_list[i], "remarks") or ""):find(key, 1, true) then
-				table.remove(new_list, i)
-			end
-		end
-		uci_set(id, "autoswitch_backup_node", new_list)
-		uci_save()
-	end
-	http.redirect(api.url("socks_config", id))
-end
-
 
 function gen_client_config()
 	local id = http.formvalue("id") or ""
@@ -268,20 +235,27 @@ function failover_status()
 	local e = {}
 	local global_enabled = uci_get("@global[0]", "enabled") == "1"
 	local fo_enabled = uci_get("@global[0]", "failover_enable") == "1"
+	local fo_strategy = uci_get("@global[0]", "failover_strategy") or "optimal"
 	local fo_mode = uci_get("@global[0]", "failover_mode") or "auto"
 	local custom_probe = uci_get("@global[0]", "failover_custom_probe") == "1"
 	local interval = tonumber(custom_probe and uci_get("@global[0]", "failover_testing_time") or nil) or 30
+	local opt_interval = tonumber(uci_get("@global[0]", "failover_opt_interval")) or 300
+	local min_diff = tonumber(uci_get("@global[0]", "failover_min_diff")) or 40
 
 	local mode_labels = {
 		auto = i18n.translate("All Available Nodes"),
 		manual = i18n.translate("Manual List"),
 		batch = i18n.translate("Group & Rules"),
 	}
+	e.strategy = fo_strategy
+	e.strategy_label = (fo_strategy == "optimal") and i18n.translate("Latency Optimal") or i18n.translate("Primary-Backup Failover")
 	e.mode = fo_mode
 	e.mode_label = mode_labels[fo_mode] or mode_labels.auto
 	e.enabled = fo_enabled
 	e.global_running = api.get_cache_var("ACL_GLOBAL_node") ~= nil
 	e.interval = interval
+	e.opt_interval = opt_interval
+	e.min_diff = min_diff
 
 	local cfg_main, target_kind, ref_node = api.resolve_failover_main_node()
 	local runtime_active = api.get_cache_var("FAILOVER_ACTIVE") == "1"
@@ -296,6 +270,10 @@ function failover_status()
 	e.running = runtime_active and daemon_alive
 
 	local main_id = e.running and (api.get_cache_var("FAILOVER_MAIN_NODE") or cfg_main) or cfg_main
+	if not e.running and fo_strategy == "optimal" and main_id then
+		local seeded = api.resolve_smart_seed_node(main_id)
+		if seeded and seeded ~= "" then main_id = seeded end
+	end
 	e.main_node_id = main_id
 	e.main_node_remark = get_node_short_remark(main_id)
 
@@ -308,15 +286,47 @@ function failover_status()
 		e.target_label = i18n.translate("Global Proxy Node")
 	end
 
-	local b_list, valid_map = api.get_failover_backup_nodes_list(main_id)
+	local b_list, valid_map = api.get_failover_pool_nodes(main_id)
+	local rtt_map = api.read_smart_rtt_map("socks_failover")
 	e.backup_count = #b_list
-	local preview = {}
-	for idx = 1, math.min(#b_list, 60) do
-		local nid = b_list[idx]
+
+	local entries = {}
+	for idx, nid in ipairs(b_list) do
 		local item = valid_map[nid]
-		preview[#preview + 1] = {
+		local rec = rtt_map[nid]
+		entries[#entries + 1] = {
 			id = nid,
+			orig_idx = idx,
 			remark = (item and item.remark) or get_node_short_remark(nid) or nid,
+			rtt = (rec and rec.rtt) or 0,
+			rtt_stage = (rec and rec.stage) or "",
+		}
+	end
+	-- Sort by measured latency in optimal mode (or auto/batch failover), preserving manual drag order in manual failover
+	if fo_strategy == "optimal" or fo_mode ~= "manual" then
+		table.sort(entries, function(a, b)
+			local a_ok = (a.rtt > 0 and a.rtt_stage ~= "fail")
+			local b_ok = (b.rtt > 0 and b.rtt_stage ~= "fail")
+			if a_ok and b_ok then
+				if a.rtt ~= b.rtt then return a.rtt < b.rtt end
+				return a.orig_idx < b.orig_idx
+			end
+			if a_ok ~= b_ok then return a_ok end
+			local a_fail = (a.rtt_stage == "fail")
+			local b_fail = (b.rtt_stage == "fail")
+			if a_fail ~= b_fail then return not a_fail end
+			return a.orig_idx < b.orig_idx
+		end)
+	end
+
+	local preview = {}
+	for idx = 1, math.min(#entries, 80) do
+		local ent = entries[idx]
+		preview[#preview + 1] = {
+			id = ent.id,
+			remark = ent.remark,
+			rtt = ent.rtt,
+			rtt_stage = ent.rtt_stage,
 		}
 	end
 	e.backup_preview = preview
@@ -330,27 +340,42 @@ function failover_status()
 		local state_file = api.TMP_PATH .. "/socks_auto_switch_socks_failover.state"
 		if fs.access(state_file) then
 			local raw = api.trim(fs.readfile(state_file) or "")
-			local t, st = raw:match("^([^|]+)|(.*)$")
+			local t, st, rtt_s = raw:match("^([^|]+)|([^|]*)|?([^|]*)")
 			if t then
 				e.last_check = t
 				e.last_result = st
+				local ms = tonumber(rtt_s) or 0
+				if ms <= 0 and act_id and rtt_map[act_id] then
+					ms = tonumber(rtt_map[act_id].rtt) or 0
+				end
+				e.active_rtt = ms
 			end
+		elseif act_id and rtt_map[act_id] then
+			e.active_rtt = tonumber(rtt_map[act_id].rtt) or 0
 		end
 	else
+		local insufficient_pool = (#b_list == 0) or (fo_strategy == "optimal" and #b_list == 1 and b_list[1] == cfg_main)
 		if not fo_enabled then
-			e.standby_reason = i18n.translate("Failover Disabled")
+			e.standby_reason = i18n.translate("Smart Optimal Disabled")
 		elseif not global_enabled then
 			e.standby_reason = i18n.translate("Standby · Main Switch Off")
 		elseif target_kind == "none" then
 			e.standby_reason = i18n.translate("Standby · No Proxy Node Selected")
-			e.main_node_hint = i18n.translate("Select a node in Main -> Proxy Node first")
+			e.main_node_hint = i18n.translate("Select a node in Basic Settings -> Proxy Node first")
+			e.main_node_hint_url = api.url("settings")
 		elseif target_kind == "shunt_no_default" or target_kind == "shunt_unsupported_default" then
 			e.standby_reason = i18n.translate("Standby · Shunt Default Is Not a Proxy Node")
 			e.main_node_hint = i18n.translate("Set Shunt Default Node to a normal proxy node")
+			local rsec = ref_node and uci_get(ref_node) or nil
+			if rsec and rsec.shunt_mode == "simple" then
+				e.main_node_hint_url = api.url("simple_shunt") .. ((ref_node ~= "simpleshunt") and ("?node=" .. api.UrlEncode(ref_node)) or "")
+			elseif ref_node and ref_node ~= "" then
+				e.main_node_hint_url = api.url("node_config", ref_node)
+			end
 		elseif target_kind == "special" or target_kind == "unsupported" then
 			e.standby_reason = i18n.translate("Standby · Current Node Has Built-in Switching")
 			e.main_node_hint = i18n.translate("Current node is URLTest / Balancing / Socks")
-		elseif #b_list == 0 then
+		elseif insufficient_pool then
 			e.standby_reason = i18n.translate("Standby · No Backup Candidates")
 		else
 			e.standby_reason = i18n.translate("Pending Apply · Click Save & Apply")
@@ -359,7 +384,7 @@ function failover_status()
 
 	local log_path = "/tmp/log/passwall.log"
 	if fs.access(log_path) then
-		local last_line = api.trim(luci.sys.exec("grep -E '故障转移|socks_failover' /tmp/log/passwall.log 2>/dev/null | tail -n 1") or "")
+		local last_line = api.trim(luci.sys.exec("grep -E '智能优选|故障转移|socks_failover' /tmp/log/passwall.log 2>/dev/null | tail -n 1") or "")
 		if last_line ~= "" then
 			e.last_log = last_line
 		end
@@ -373,7 +398,7 @@ function failover_action()
 	if act == "log" then
 		local out = ""
 		if fs.access("/tmp/log/passwall.log") then
-			out = luci.sys.exec("grep -E '故障转移|socks_failover' /tmp/log/passwall.log 2>/dev/null | tail -n 80") or ""
+			out = luci.sys.exec("grep -E '智能优选|故障转移|socks_failover' /tmp/log/passwall.log 2>/dev/null | tail -n 80") or ""
 		end
 		http_write_json({ code = 0, log = out })
 		return
@@ -389,6 +414,7 @@ function failover_action()
 		if fs.access(pid_file) then
 			local pid = api.trim(fs.readfile(pid_file) or "")
 			if pid:match("^%d+$") then
+				fs.writefile(api.TMP_PATH .. "/socks_auto_switch_socks_failover.force", "1")
 				luci.sys.call("kill -USR1 " .. pid .. " >/dev/null 2>&1")
 			end
 		end
@@ -399,12 +425,12 @@ function failover_action()
 		if target and target ~= "" and uci_get(target) then
 			local rmk = uci_get(target, "remarks") or target
 			local ntype = uci_get(target, "type") or ""
-			local label = (act == "restore") and "手动切回主节点" or "手动切换候选节点"
+			local label = (act == "restore") and "手动切回初始主节点" or "手动切换候选节点"
 			local cmd = string.format(
-				"( . /usr/share/passwall/utils.sh; echolog %s; NO_REC_PROCESS=1 /usr/share/passwall/app.sh socks_node_switch flag=socks_failover new_node=%s && echolog %s ) </dev/null >/dev/null 2>&1 &",
-				util.shellquote("故障转移检测：" .. label .. "【" .. ntype .. "：[" .. rmk .. "]】"),
+				"( . /usr/share/passwall/utils.sh; echolog %s; NO_REC_PROCESS=1 /usr/share/passwall/app.sh socks_node_switch flag=socks_failover new_node=%s manual=1 && echolog %s ) </dev/null >/dev/null 2>&1 &",
+				util.shellquote("智能优选检测：" .. label .. "【" .. ntype .. "：[" .. rmk .. "]】"),
 				util.shellquote(target),
-				util.shellquote("故障转移检测：节点切换完毕！")
+				util.shellquote("智能优选检测：节点切换完毕！")
 			)
 			luci.sys.call(cmd)
 			http_write_json({ code = 0 })
@@ -489,68 +515,188 @@ function get_chinadns_log()
 	end
 end
 
+function redirect_to_node_subscribe()
+	http.redirect(api.url("node_list") .. "?tab=subscribe")
+end
+
+function redirect_to_acl()
+	http.redirect(api.url("other") .. "?tab=acl")
+end
+
+function redirect_to_maintain()
+	http.redirect(api.url("other") .. "?tab=app_update")
+end
+
+function redirect_to_rule()
+	http.redirect(api.url("rule"))
+end
+
 function get_log()
-	-- luci.sys.exec("[ -f /tmp/log/passwall.log ] && sed '1!G;h;$!d' /tmp/log/passwall.log > /tmp/log/passwall_show.log")
-	http.write(luci.sys.exec("[ -f '/tmp/log/passwall.log' ] && cat /tmp/log/passwall.log"))
+	http.write(luci.sys.exec("[ -f '/tmp/log/passwall.log' ] && tail -n 3000 /tmp/log/passwall.log"))
 end
 
 function clear_log()
-	luci.sys.call("echo '' > /tmp/log/passwall.log")
+	local ltype = http.formvalue("type") or "main"
+	local target = "/tmp/log/passwall.log"
+	if ltype == "node" then
+		target = api.TMP_PATH .. "/acl/default/global.log"
+	elseif ltype == "dns" then
+		target = api.TMP_PATH .. "/acl/default/chinadns_ng.log"
+	elseif ltype == "failover" then
+		if fs.access(target) then
+			luci.sys.call("grep -v -E '智能优选|故障转移|socks_failover' /tmp/log/passwall.log > /tmp/log/passwall.log.tmp 2>/dev/null; mv -f /tmp/log/passwall.log.tmp /tmp/log/passwall.log")
+		end
+		http_write_json({ code = 1 })
+		return
+	end
+	if fs.access(target) then
+		fs.writefile(target, "")
+	end
+	http_write_json({ code = 1 })
 end
 
-function check_site(host, port)
-    local nixio = require "nixio"
-    local socket = nixio.socket("inet", "stream")
-    socket:setopt("socket", "rcvtimeo", 2)
-    socket:setopt("socket", "sndtimeo", 2)
-    local ret = socket:connect(host, port)
-    socket:close()
-    return ret
+function log_center_data()
+	local ltype = http.formvalue("type") or "main"
+	local node_on = (uci_get("@global[0]", "log_node") == "1")
+	local dns_on = (uci_get("@global[0]", "log_chinadns_ng") == "1")
+	local loglevel = uci_get("@global[0]", "loglevel") or "warn"
+	local target = "/tmp/log/passwall.log"
+	local enabled = true
+	if ltype == "node" then
+		target = api.TMP_PATH .. "/acl/default/global.log"
+		enabled = node_on
+	elseif ltype == "dns" then
+		target = api.TMP_PATH .. "/acl/default/chinadns_ng.log"
+		enabled = dns_on
+	end
+	local content = ""
+	if ltype == "failover" then
+		if fs.access(target) then
+			content = luci.sys.exec("grep -E '智能优选|故障转移|socks_failover' " .. util.shellquote(target) .. " 2>/dev/null | tail -n 800") or ""
+		end
+	elseif fs.access(target) then
+		content = luci.sys.exec("tail -n 3000 " .. util.shellquote(target)) or ""
+	end
+	http_write_json({
+		type = ltype,
+		path = target,
+		enabled = enabled,
+		node_enabled = node_on,
+		dns_enabled = dns_on,
+		simple_dns_takeover = (api.get_cache_var("GLOBAL_DNS_BACKEND") == "passthrough"),
+		loglevel = loglevel,
+		content = content
+	})
+end
+
+function log_center_toggle()
+	local ltype = http.formvalue("type") or ""
+	local enable = (http.formvalue("enable") == "1") and "1" or "0"
+	local loglevel = http.formvalue("loglevel") or ""
+	if ltype == "node" then
+		uci_set("@global[0]", "log_node", enable)
+		if loglevel == "debug" or loglevel == "info" or loglevel == "warn" or loglevel == "error" then
+			uci_set("@global[0]", "loglevel", loglevel)
+		end
+	elseif ltype == "dns" then
+		uci_set("@global[0]", "log_chinadns_ng", enable)
+	else
+		http_write_json_error()
+		return
+	end
+	uci_save(true)
+	if uci_get("@global[0]", "enabled") == "1" then
+		luci.sys.call("(/etc/init.d/passwall restart) </dev/null >/dev/null 2>&1 &")
+	end
+	http_write_json_ok()
+end
+
+local COUNTRY_NAMES = {
+    AD = "安道尔", AE = "阿联酋", AF = "阿富汗", AG = "安提瓜和巴布达", AI = "安圭拉",
+    AL = "阿尔巴尼亚", AM = "亚美尼亚", AO = "安哥拉", AQ = "南极洲", AR = "阿根廷",
+    AS = "美属萨摩亚", AT = "奥地利", AU = "澳大利亚", AW = "阿鲁巴", AX = "奥兰群岛",
+    AZ = "阿塞拜疆", BA = "波黑", BB = "巴巴多斯", BD = "孟加拉国", BE = "比利时",
+    BF = "布基纳法索", BG = "保加利亚", BH = "巴林", BI = "布隆迪", BJ = "贝宁",
+    BL = "圣巴泰勒米", BM = "百慕大", BN = "文莱", BO = "玻利维亚", BQ = "荷属加勒比",
+    BR = "巴西", BS = "巴哈马", BT = "不丹", BV = "布韦岛", BW = "博茨瓦纳",
+    BY = "白俄罗斯", BZ = "伯利兹", CA = "加拿大", CC = "科科斯群岛", CD = "刚果(金)",
+    CF = "中非", CG = "刚果(布)", CH = "瑞士", CI = "科特迪瓦", CK = "库克群岛",
+    CL = "智利", CM = "喀麦隆", CN = "中国", CO = "哥伦比亚", CR = "哥斯达黎加",
+    CU = "古巴", CV = "佛得角", CW = "库拉索", CX = "圣诞岛", CY = "塞浦路斯",
+    CZ = "捷克", DE = "德国", DJ = "吉布提", DK = "丹麦", DM = "多米尼克",
+    DO = "多米尼加", DZ = "阿尔及利亚", EC = "厄瓜多尔", EE = "爱沙尼亚", EG = "埃及",
+    EH = "西撒哈拉", ER = "厄立特里亚", ES = "西班牙", ET = "埃塞俄比亚", EU = "欧盟",
+    FI = "芬兰", FJ = "斐济", FK = "福克兰群岛", FM = "密克罗尼西亚", FO = "法罗群岛",
+    FR = "法国", GA = "加蓬", GB = "英国", GD = "格林纳达", GE = "格鲁吉亚",
+    GF = "法属圭亚那", GG = "根西岛", GH = "加纳", GI = "直布罗陀", GL = "格陵兰",
+    GM = "冈比亚", GN = "几内亚", GP = "瓜德罗普", GQ = "赤道几内亚", GR = "希腊",
+    GT = "危地马拉", GU = "关岛", GW = "几内亚比绍", GY = "圭亚那", HK = "香港",
+    HM = "赫德岛", HN = "洪都拉斯", HR = "克罗地亚", HT = "海地", HU = "匈牙利",
+    ID = "印度尼西亚", IE = "爱尔兰", IL = "以色列", IM = "马恩岛", IN = "印度",
+    IO = "英属印度洋领地", IQ = "伊拉克", IR = "伊朗", IS = "冰岛", IT = "意大利",
+    JE = "泽西岛", JM = "牙买加", JO = "约旦", JP = "日本", KE = "肯尼亚",
+    KG = "吉尔吉斯斯坦", KH = "柬埔寨", KI = "基里巴斯", KM = "科摩罗", KN = "圣基茨和尼维斯",
+    KP = "朝鲜", KR = "韩国", KW = "科威特", KY = "开曼群岛", KZ = "哈萨克斯坦",
+    LA = "老挝", LB = "黎巴嫩", LC = "圣卢西亚", LI = "列支敦士登", LK = "斯里兰卡",
+    LR = "利比里亚", LS = "莱索托", LT = "立陶宛", LU = "卢森堡", LV = "拉脱维亚",
+    LY = "利比亚", MA = "摩洛哥", MC = "摩纳哥", MD = "摩尔多瓦", ME = "黑山",
+    MF = "法属圣马丁", MG = "马达加斯加", MH = "马绍尔群岛", MK = "北马其顿", ML = "马里",
+    MM = "缅甸", MN = "蒙古", MO = "澳门", MP = "北马里亚纳", MQ = "马提尼克",
+    MR = "毛里塔尼亚", MS = "蒙特塞拉特", MT = "马耳他", MU = "毛里求斯", MV = "马尔代夫",
+    MW = "马拉维", MX = "墨西哥", MY = "马来西亚", MZ = "莫桑比克", NA = "纳米比亚",
+    NC = "新喀里多尼亚", NE = "尼日尔", NF = "诺福克岛", NG = "尼日利亚", NI = "尼加拉瓜",
+    NL = "荷兰", NO = "挪威", NP = "尼泊尔", NR = "瑙鲁", NU = "纽埃",
+    NZ = "新西兰", OM = "阿曼", PA = "巴拿马", PE = "秘鲁", PF = "法属波利尼西亚",
+    PG = "巴布亚新几内亚", PH = "菲律宾", PK = "巴基斯坦", PL = "波兰", PM = "圣皮埃尔和密克隆",
+    PR = "波多黎各", PS = "巴勒斯坦", PT = "葡萄牙", PW = "帕劳", PY = "巴拉圭",
+    QA = "卡塔尔", RE = "留尼汪", RO = "罗马尼亚", RS = "塞尔维亚", RU = "俄罗斯",
+    RW = "卢旺达", SA = "沙特阿拉伯", SB = "所罗门群岛", SC = "塞舌尔", SD = "苏丹",
+    SE = "瑞典", SG = "新加坡", SI = "斯洛文尼亚", SJ = "斯瓦尔巴", SK = "斯洛伐克",
+    SL = "塞拉利昂", SM = "圣马力诺", SN = "塞内加尔", SO = "索马里", SR = "苏里南",
+    SS = "南苏丹", ST = "圣多美和普林西比", SV = "萨尔瓦多", SY = "叙利亚", SZ = "斯威士兰",
+    TC = "特克斯和凯科斯", TD = "乍得", TF = "法属南部领地", TG = "多哥", TH = "泰国",
+    TJ = "塔吉克斯坦", TK = "托克劳", TL = "东帝汶", TM = "土库曼斯坦", TN = "突尼斯",
+    TO = "汤加", TR = "土耳其", TT = "特立尼达和多巴哥", TV = "图瓦卢", TW = "台湾",
+    TZ = "坦桑尼亚", UA = "乌克兰", UG = "乌干达", US = "美国", UY = "乌拉圭",
+    UZ = "乌兹别克斯坦", VA = "梵蒂冈", VC = "圣文森特和格林纳丁斯", VE = "委内瑞拉", VG = "英属维尔京群岛",
+    VI = "美属维尔京群岛", VN = "越南", VU = "瓦努阿图", WF = "瓦利斯和富图纳", WS = "萨摩亚",
+    XK = "科索沃", YE = "也门", YT = "马约特", ZA = "南非", ZM = "赞比亚",
+    ZW = "津巴布韦"
+}
+
+function get_country_name(countryCode)
+    return countryCode and COUNTRY_NAMES[string.upper(countryCode)] or nil
 end
 
 function get_ip_geo_info()
-    local result = luci.sys.exec('curl --retry 3 -m 10 -LfsA "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/86.0.4240.183 Safari/537.36" http://ip-api.com/json/')
-    local json = require "luci.jsonc"
-    local info = json.parse(result or "") or {}
-    local cc = (type(info.countryCode) == "string" and info.countryCode ~= "") and info.countryCode or nil
-    return {
-        flag = cc and string.lower(cc) or "un",
-        country = (cc and get_country_name(cc)) or "Unknown",
-        ip = info.query or "",
-        isp = info.isp or ""
-    }
-end
-
-function get_country_name(countryCode)
-    local country_names = {
-        US = "美国", CN = "中国", JP = "日本", GB = "英国", DE = "德国",
-        FR = "法国", BR = "巴西", IT = "意大利", RU = "俄罗斯", CA = "加拿大",
-        KR = "韩国", ES = "西班牙", AU = "澳大利亚", MX = "墨西哥", ID = "印度尼西亚",
-        NL = "荷兰", TR = "土耳其", CH = "瑞士", SA = "沙特阿拉伯", SE = "瑞典",
-        PL = "波兰", BE = "比利时", AR = "阿根廷", NO = "挪威", AT = "奥地利",
-        TW = "台湾", ZA = "南非", TH = "泰国", DK = "丹麦", MY = "马来西亚",
-        PH = "菲律宾", SG = "新加坡", IE = "爱尔兰", HK = "香港", FI = "芬兰",
-        CL = "智利", PT = "葡萄牙", GR = "希腊", IL = "以色列", NZ = "新西兰",
-        CZ = "捷克", RO = "罗马尼亚", VN = "越南", UA = "乌克兰", HU = "匈牙利",
-        AE = "阿联酋", CO = "哥伦比亚", IN = "印度", EG = "埃及", PE = "秘鲁", TW = "台湾"
-    }
-    return country_names[countryCode]
+	local localhost_proxy = uci_get("@global[0]", "localhost_proxy") or "1"
+	local socks_server = (localhost_proxy == "0" and api.get_cache_var("ENABLED_DEFAULT_ACL") == "1") and api.get_cache_var("GLOBAL_SOCKS_server") or ""
+	local chn_list = uci_get("@global[0]", "chn_list") or "direct"
+	local gfw_list = uci_get("@global[0]", "use_gfw_list") or "1"
+	local proxy_mode = uci_get("@global[0]", "tcp_proxy_mode") or "proxy"
+	local proxy_arg = ""
+	if socks_server and socks_server ~= "" and not (chn_list == "proxy" and gfw_list == "0" and proxy_mode ~= "proxy") then
+		proxy_arg = "-x " .. util.shellquote("socks5h://" .. socks_server) .. " "
+	end
+	local result = luci.sys.exec('/usr/bin/curl --connect-timeout 3 -m 5 -LfsA "Mozilla/5.0" ' .. proxy_arg .. 'http://ip-api.com/json/')
+	local info = jsonParse(result or "") or {}
+	local raw_cc = (type(info.countryCode) == "string") and info.countryCode:match("^[A-Za-z][A-Za-z0-9_%-]*$") or nil
+	local cc = raw_cc and string.upper(raw_cc) or nil
+	local flag = cc and string.lower(cc) or "un"
+	local has_flag = (flag ~= "un") and (fs.access("/www/luci-static/passwall/flags/" .. flag .. ".svg") and true or false) or false
+	local api_country = (type(info.country) == "string" and info.country ~= "") and info.country or nil
+	return {
+		flag = flag,
+		flag_code = cc or "",
+		has_flag = has_flag,
+		country = (cc and get_country_name(cc)) or api_country or (cc or "Unknown"),
+		ip = info.query or "",
+		isp = info.isp or ""
+	}
 end
 
 function check_ip()
-    local e = {}
-    local port = 80
-    local geo_info = get_ip_geo_info(ip)
-    e.ip = geo_info.ip
-    e.flag = geo_info.flag
-    e.country = geo_info.country
-    e.isp = geo_info.isp
-    e.baidu = check_site('www.baidu.com', port)
-    e.taobao = check_site('www.taobao.com', port)
-    e.google = check_site('www.google.com', port)
-    e.youtube = check_site('www.youtube.com', port)
-    luci.http.prepare_content('application/json')
-    luci.http.write_json(e)
+	http_write_json(get_ip_geo_info())
 end
 
 function index_status()
@@ -587,23 +733,30 @@ function index_status()
 		end
 	end
 
-	local normal_count = 0
-	uci_foreach("nodes", function(n)
-		if not (n.protocol and n.protocol:find("^_")) and n.address and n.address ~= "" then
-			normal_count = normal_count + 1
-		end
-	end)
-	e.normal_node_count = normal_count
 	e.global_enabled = uci_get("@global[0]", "enabled") == "1"
 	e.service_running = default_acl_on and (e["tcp_status"] == true)
 
 	local cfg_node = uci_get("@global[0]", "node") or ""
 	local run_node = default_acl_on and (api.get_cache_var("ACL_GLOBAL_node") or cfg_node) or cfg_node
+	e.run_node_id = run_node
+	e.failover_active = (default_acl_on and api.get_cache_var("FAILOVER_ACTIVE") == "1") and true or false
+	if e.failover_active then
+		local st_file = api.TMP_PATH .. "/socks_auto_switch_socks_failover.state"
+		if fs.access(st_file) then
+			local raw_st = api.trim(fs.readfile(st_file) or "")
+			local _, st_code, st_ms = raw_st:match("^([^|]+)|([^|]*)|?([^|]*)")
+			local ms_num = (st_code == "0") and tonumber(st_ms) or 0
+			if ms_num and ms_num > 0 then e.failover_rtt = ms_num end
+		end
+	end
 	if run_node == "socks_failover" then
+		e.is_failover = true
 		local fo_act = api.get_cache_var("socks_failover") or api.get_cache_var("FAILOVER_MAIN_NODE")
-		e.node_label = i18n.translate("Failover") .. " → " .. (get_node_short_remark(fo_act) or fo_act or "")
+		local rtt_suffix = e.failover_rtt and (" (" .. e.failover_rtt .. "ms)") or ""
+		e.node_label = i18n.translate("Smart Optimal") .. " → " .. (get_node_short_remark(fo_act) or fo_act or "") .. rtt_suffix
 	elseif run_node ~= "" then
 		local nsec = uci_get(run_node)
+		e.is_shunt = (nsec and nsec.protocol == "_shunt") and true or false
 		e.is_simple_shunt = (nsec and nsec.protocol == "_shunt" and nsec.shunt_mode == "simple") and true or false
 		if nsec and nsec.protocol == "_shunt" then
 			local s_title = nsec.remarks or i18n.translate("Shunt")
@@ -824,6 +977,29 @@ function set_node()
 					uci_set(type, "remote_dns_doh", "https://1.1.1.1/dns-query")
 				end
 			end
+		elseif uci_get(type, "dns_mode_auto") ~= "0" then
+			local cur_dns_mode = uci_get(type, "dns_mode") or ""
+			if cur_dns_mode ~= "tcp" and cur_dns_mode ~= "udp" then
+				local has_sb = api.finded_com("sing-box")
+				local has_xr = api.finded_com("xray")
+				local node_type = uci_get(section, "type") or ""
+				local new_dns_mode = (node_type == "Xray" and has_xr) and "xray"
+					or ((node_type == "sing-box" and has_sb) and "sing-box"
+					or (has_sb and "sing-box" or (has_xr and "xray" or "tcp")))
+				if cur_dns_mode ~= new_dns_mode then
+					uci_set(type, "dns_mode", new_dns_mode)
+					local cur_dm = uci_get(type, "v2ray_dns_mode")
+					if new_dns_mode == "xray" then
+						if not cur_dm or cur_dm == "" or cur_dm == "http3" then
+							uci_set(type, "v2ray_dns_mode", "doh")
+						elseif cur_dm == "tls" or cur_dm == "quic" then
+							uci_set(type, "v2ray_dns_mode", "tcp")
+						end
+					elseif new_dns_mode == "sing-box" and (not cur_dm or cur_dm == "") then
+						uci_set(type, "v2ray_dns_mode", "doh")
+					end
+				end
+			end
 		end
 	else
 		if config == "default_node" then
@@ -836,7 +1012,13 @@ function set_node()
 	end
 	uci_set(type, config, section)
 	uci_save(true, true)
-	http.redirect(api.url("log"))
+	local ref = http.getenv("HTTP_REFERER") or ""
+	local ref_path = ref:match("^https?://[^/]+(/.*)$") or ref
+	if ref_path ~= "" and ref_path:find("/" .. appname, 1, true) and not ref_path:find("/" .. appname .. "/log", 1, true) then
+		http.redirect(ref_path)
+	else
+		http.redirect(api.url("node_list"))
+	end
 end
 
 function copy_node()
@@ -1146,8 +1328,74 @@ function update_rules()
 		http_write_json_error({ message = "missing update target" })
 		return
 	end
-	luci.sys.call("lua /usr/share/passwall/rule_update.lua log " .. util.shellquote(update) .. " > /dev/null 2>&1 &")
-	http_write_json()
+	local rule_log_file = api.CACHE_PATH .. "/rule_manual.log"
+	local rule_state_file = api.CACHE_PATH .. "/rule_manual.state"
+	fs.mkdirr(api.CACHE_PATH)
+	local is_locked, holder = probe_sub_rule_lock()
+	if is_locked then
+		if holder == "r" and fs.access(rule_log_file) then
+			if not fs.access(rule_state_file) then
+				fs.writefile(rule_state_file, "running|" .. tostring(os.time()))
+			end
+			http_write_json_ok()
+			return
+		end
+		fs.writefile(rule_log_file, os.date("%Y-%m-%d %H:%M:%S: ") .. "节点订阅正在后台运行，本次规则更新跳过，请稍候再试。\n")
+		fs.writefile(rule_state_file, "error|" .. tostring(os.time()))
+		http_write_json_ok()
+		return
+	end
+	fs.writefile(rule_log_file, os.date("%Y-%m-%d %H:%M:%S: ") .. "正在启动规则更新任务 (" .. update .. ")...\n")
+	fs.writefile(rule_state_file, "starting|" .. tostring(os.time()))
+	luci.sys.call("(lua /usr/share/passwall/rule_update.lua log " .. util.shellquote(update) .. " manual) </dev/null >/dev/null 2>&1 &")
+	http_write_json_ok()
+end
+
+function rule_update_status()
+	local rule_log_file = api.CACHE_PATH .. "/rule_manual.log"
+	local rule_state_file = api.CACHE_PATH .. "/rule_manual.state"
+	local raw_state = fs.readfile(rule_state_file) or ""
+	local state, ts = raw_state:match("^([%a_]+)|(%d+)")
+	ts = tonumber(ts) or 0
+	local is_locked = probe_sub_rule_lock()
+	local running = false
+	if state == "ok" or state == "warn" or state == "error" then
+		running = false
+	elseif state == "running" then
+		if is_locked then
+			running = true
+		else
+			local recheck = (fs.readfile(rule_state_file) or ""):match("^([%a_]+)|")
+			if recheck == "ok" or recheck == "warn" or recheck == "error" then
+				state = recheck
+				running = false
+			else
+				state = "error"
+				running = false
+			end
+		end
+	elseif state == "starting" then
+		if is_locked then
+			state = "running"
+			running = true
+		elseif (os.time() - ts) <= 5 then
+			running = true
+		else
+			local recheck = (fs.readfile(rule_state_file) or ""):match("^([%a_]+)|")
+			if recheck and recheck ~= "starting" then
+				state = recheck
+				running = (recheck == "running" and is_locked) or false
+			else
+				state = "error"
+				running = false
+			end
+		end
+	else
+		state = "idle"
+		running = false
+	end
+	local log_txt = fs.readfile(rule_log_file) or ""
+	http_write_json({ running = running, status = state, log = log_txt })
 end
 
 function rollback_rules()
@@ -1239,24 +1487,7 @@ function com_version(comname)
 	http_write_json_ok(version)
 end
 
-function read_rulelist()
-	local rule_type = http.formvalue("type")
-	local rule_path
-	if rule_type == "gfw" then
-		rule_path = "/usr/share/passwall/rules/gfwlist"
-	elseif rule_type == "chn" then
-		rule_path = "/usr/share/passwall/rules/chnlist"
-	elseif rule_type == "chnroute" then
-		rule_path = "/usr/share/passwall/rules/chnroute"
-	else
-		http.status(400, "Invalid rule type")
-		return
-	end
-	if fs.access(rule_path) then
-		http.prepare_content("text/plain")
-		http.write(fs.readfile(rule_path))
-	end
-end
+
 
 local backup_files = {
 	"/etc/config/passwall",
@@ -1482,17 +1713,108 @@ local function upsert_subscribe_item(section, remark, current_url)
 	return true
 end
 
+probe_sub_rule_lock = function()
+	local lock_fd = api.nixio.open(api.LOCK_PREFIX .. "_sub_rule.lock", api.nixio.open_flags("rdwr", "creat"))
+	local is_locked, holder = false, ""
+	if lock_fd then
+		if lock_fd:lock("tlock") then
+			lock_fd:lock("ulock")
+		else
+			is_locked = true
+			holder = lock_fd:read(1) or ""
+		end
+		lock_fd:close()
+	end
+	return is_locked, holder
+end
+
+local function start_manual_subscribe(cmd_args)
+	local sub_log_file = api.CACHE_PATH .. "/sub_manual.log"
+	local sub_state_file = api.CACHE_PATH .. "/sub_manual.state"
+	fs.mkdirr(api.CACHE_PATH)
+	local is_locked, holder = probe_sub_rule_lock()
+	if is_locked then
+		if holder == "s" and fs.access(sub_log_file) then
+			if not fs.access(sub_state_file) then
+				fs.writefile(sub_state_file, "running|" .. tostring(os.time()))
+			end
+			return
+		end
+		fs.writefile(sub_log_file, os.date("%Y-%m-%d %H:%M:%S ") .. "规则更新正在后台运行，本次订阅请求跳过，请稍候再试。\n")
+		fs.writefile(sub_state_file, "error|" .. tostring(os.time()))
+		return
+	end
+	fs.writefile(sub_log_file, os.date("%Y-%m-%d %H:%M:%S ") .. "正在启动订阅任务...\n")
+	fs.writefile(sub_state_file, "starting|" .. tostring(os.time()))
+	luci.sys.call("(lua /usr/share/" .. appname .. "/subscribe.lua " .. cmd_args .. ") </dev/null >/dev/null 2>&1 &")
+end
+
+function subscribe_status()
+	local sub_log_file = api.CACHE_PATH .. "/sub_manual.log"
+	local sub_state_file = api.CACHE_PATH .. "/sub_manual.state"
+	local raw_state = fs.readfile(sub_state_file) or ""
+	local state, ts = raw_state:match("^([%a_]+)|(%d+)")
+	ts = tonumber(ts) or 0
+	local is_locked = probe_sub_rule_lock()
+	local running = false
+	if state == "ok" or state == "warn" or state == "error" then
+		running = false
+	elseif state == "running" then
+		if is_locked then
+			running = true
+		else
+			local recheck = (fs.readfile(sub_state_file) or ""):match("^([%a_]+)|")
+			if recheck == "ok" or recheck == "warn" or recheck == "error" then
+				state = recheck
+				running = false
+			else
+				state = "error"
+				running = false
+			end
+		end
+	elseif state == "starting" then
+		if is_locked then
+			state = "running"
+			running = true
+		elseif (os.time() - ts) <= 5 then
+			running = true
+		else
+			local recheck = (fs.readfile(sub_state_file) or ""):match("^([%a_]+)|")
+			if recheck and recheck ~= "starting" then
+				state = recheck
+				running = (recheck == "running" and is_locked) or false
+			else
+				state = "error"
+				running = false
+			end
+		end
+	else
+		state = "idle"
+		running = false
+	end
+	local log_txt = fs.readfile(sub_log_file) or ""
+	http_write_json({ running = running, status = state, log = log_txt })
+end
+
 function subscribe_manual()
 	local section = http.formvalue("section") or ""
 	local current_url = http.formvalue("url") or ""
 	local remark = http.formvalue("remark")
+	local access_mode = http.formvalue("access_mode")
+	local user_agent = http.formvalue("user_agent")
 	local ok, err = upsert_subscribe_item(section, remark, current_url)
 	if not ok then
 		http_write_json({ success = false, msg = err })
 		return
 	end
+	if access_mode ~= nil then
+		if access_mode == "" then uci_del(section, "access_mode") else uci_set(section, "access_mode", access_mode) end
+	end
+	if user_agent and user_agent ~= "" then
+		uci_set(section, "user_agent", user_agent)
+	end
 	uci_save(true, true)
-	luci.sys.call("(lua /usr/share/" .. appname .. "/subscribe.lua start " .. util.shellquote(section) .. " manual) </dev/null >/dev/null 2>&1 &")
+	start_manual_subscribe("start " .. util.shellquote(section) .. " manual")
 	http_write_json({ success = true, msg = "Subscribe triggered." })
 end
 
@@ -1515,13 +1837,23 @@ function subscribe_manual_all()
 		end
 	end
 	uci_save(true, true)
-	luci.sys.call("(lua /usr/share/" .. appname .. "/subscribe.lua start all manual) </dev/null >/dev/null 2>&1 &")
+	start_manual_subscribe("start all manual")
 	http_write_json({ success = true, msg = "Subscribe triggered." })
 end
 
 function flush_set()
 	local redirect = http.formvalue("redirect") or "0"
 	local reload = http.formvalue("reload") or "0"
+	local ajax = http.formvalue("ajax") or "0"
+	if ajax == "1" then
+		uci_set('@global[0]', "flush_set", "1")
+		uci_save(true)
+		if reload == "1" and uci_get("@global[0]", "enabled") == "1" then
+			luci.sys.call("(/etc/init.d/passwall restart) </dev/null >/dev/null 2>&1 &")
+		end
+		http_write_json_ok()
+		return
+	end
 	if reload == "1" then
 		uci_set('@global[0]', "flush_set", "1")
 		uci_save(true, true)
@@ -1529,7 +1861,13 @@ function flush_set()
 		api.sh_uci_set(c_config, "@global[0]", "flush_set", "1", true)
 	end
 	if redirect == "1" then
-		http.redirect(api.url("log"))
+		local ref = http.getenv("HTTP_REFERER") or ""
+		local ref_path = ref:match("^https?://[^/]+(/.*)$") or ref
+		if ref_path ~= "" and ref_path:find("/" .. appname, 1, true) and not ref_path:find("/" .. appname .. "/log", 1, true) then
+			http.redirect(ref_path)
+		else
+			http.redirect(api.url("settings"))
+		end
 	end
 end
 
@@ -1622,7 +1960,7 @@ function delete_select_shunt_rules()
 	end)
 	if redirect == "1" then
 		uci_save()
-		http.redirect(api.url("rule"))
+		http.redirect(api.url("rule") .. "?tab=shunt_rules")
 	else
 		uci_save(true, true)
 	end
@@ -1765,7 +2103,7 @@ function activate_simple_shunt()
 		luci.sys.call("(/etc/init.d/passwall restart) </dev/null >/dev/null 2>&1 &")
 	end
 
-	if redir == "log" or (redir == "auto" and is_on) then
+	if redir == "log" then
 		http.redirect(api.url("log"))
 	elseif redir == "settings" then
 		http.redirect(api.url("settings"))
@@ -1787,8 +2125,17 @@ end
 local function ensure_normal_dns_mode()
 	local has_sb = api.finded_com("sing-box")
 	local has_xr = api.finded_com("xray")
-	local cur_mode = uci_get("@global[0]", "dns_mode")
-	if cur_mode == "sing-box" and not has_sb then
+	local cur_mode = uci_get("@global[0]", "dns_mode") or ""
+	if uci_get("@global[0]", "dns_mode_auto") ~= "0" and cur_mode ~= "tcp" and cur_mode ~= "udp" then
+		local gnode = uci_get("@global[0]", "node") or ""
+		local ntype = (gnode ~= "") and (uci_get(gnode, "type") or "") or ""
+		local target = (ntype == "Xray" and has_xr) and "xray"
+			or ((ntype == "sing-box" and has_sb) and "sing-box"
+			or (has_sb and "sing-box" or (has_xr and "xray" or "tcp")))
+		if cur_mode ~= target then
+			uci_set("@global[0]", "dns_mode", target)
+		end
+	elseif cur_mode == "sing-box" and not has_sb then
 		uci_set("@global[0]", "dns_mode", has_xr and "xray" or "tcp")
 	elseif cur_mode == "xray" and not has_xr then
 		uci_set("@global[0]", "dns_mode", has_sb and "sing-box" or "tcp")
@@ -1968,8 +2315,9 @@ function quick_setup()
 		uci_save(true, true)
 		local sid_arg = util.shellquote(table.concat(sids, ","))
 		local qs_arg = auto_start and " quickstart" or ""
-		luci.sys.call("(lua /usr/share/passwall/subscribe.lua start " .. sid_arg .. " manual" .. qs_arg .. ") </dev/null >/dev/null 2>&1 &")
-		http_write_json_ok({ mode = "subscribe", redirect = api.url("log") })
+		start_manual_subscribe("start " .. sid_arg .. " manual" .. qs_arg)
+		local target_redir = auto_start and api.url("settings") or api.url("node_list")
+		http_write_json_ok({ mode = "subscribe", redirect = target_redir })
 		return
 	end
 
@@ -2003,7 +2351,7 @@ function quick_setup()
 		uci_set("@global[0]", "enabled", "1")
 		uci_save(true, true)
 		luci.sys.call("(/etc/init.d/passwall restart) </dev/null >/dev/null 2>&1 &")
-		http_write_json_ok({ mode = "links", redirect = api.url("log") })
+		http_write_json_ok({ mode = "links", redirect = api.url("settings") })
 	else
 		uci_save(true, true)
 		local list_url = api.url("node_list") .. (grp ~= "default" and ("?group=" .. api.UrlEncode(grp)) or "")

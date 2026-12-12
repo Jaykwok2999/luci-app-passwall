@@ -87,8 +87,14 @@ def_node.write = function(self, section, value)
 	return orig_def_node_write(self, section, value)
 end
 
-local def_fb = add_option(DynamicList, "default_fallback_nodes", translate("Default Fallback Nodes"),
-	translate("Ordered backup nodes when the default outbound is a proxy node."))
+local def_fb_desc = translate("Ordered backup nodes when the default outbound is a proxy node.")
+if is_this_active_shunt and m:get("@global[0]", "failover_enable") == "1" then
+	def_fb_desc = def_fb_desc .. string.format(
+		'<br><span style="color:#2563eb;font-weight:600;">● %s</span> <a href="%s" style="font-weight:600;text-decoration:underline;">%s →</a>',
+		translate("Global Smart Optimal is currently enabled and manages default-outbound latency selection and failover."),
+		api.url("failover"), translate("Open Smart Optimal"))
+end
+local def_fb = add_option(DynamicList, "default_fallback_nodes", translate("Default Fallback Nodes"), def_fb_desc)
 def_fb.template = m:template_path("/cbi/nodes_dynamiclist")
 def_fb.group = {}
 def_fb.rmempty = true
@@ -117,21 +123,34 @@ def_fb.write = function(self, section, value)
 	return orig_def_fb_write(self, section, clean)
 end
 
--- 2. Collapsible Advanced Shunt & Rule Set Options Toggle
-local adv_toggle = add_option(DummyValue, "_simple_adv_toggle", "　")
-adv_toggle.rawhtml = true
-adv_toggle.write = function() end
-adv_toggle.remove = function() end
-adv_toggle.cfgvalue = function()
-	return string.format([[
-		<button type="button" id="pw_simple_adv_btn" class="btn cbi-button cbi-button-edit" onclick="window.pwToggleSimpleAdv && window.pwToggleSimpleAdv(this)" data-expand="%s" data-collapse="%s">%s</button>
-		<span style="margin-left:8px;font-size:12px;opacity:0.75;">%s</span>
-	]],
-	translate("Show Advanced Shunt Options"),
-	translate("Hide Advanced Shunt Options"),
-	translate("Show Advanced Shunt Options"),
-	translate("DNS takeover, FakeDNS, health probe, and rule-set source settings (pre-configured for out-of-the-box use)."))
+-- 2. Collapsible Advanced Shunt & Rule Set Options Toggle (only needed when embedded inside node_config)
+if data.from ~= "simple_shunt" then
+	local adv_toggle = add_option(DummyValue, "_simple_adv_toggle", "　")
+	adv_toggle.rawhtml = true
+	adv_toggle.write = function() end
+	adv_toggle.remove = function() end
+	adv_toggle.cfgvalue = function()
+		return string.format([[
+			<button type="button" id="pw_simple_adv_btn" class="btn cbi-button cbi-button-edit" onclick="window.pwToggleSimpleAdv && window.pwToggleSimpleAdv(this)" data-expand="%s" data-collapse="%s">%s</button>
+			<span style="margin-left:8px;font-size:12px;opacity:0.75;">%s</span>
+		]],
+		translate("Show Advanced Shunt Options"),
+		translate("Hide Advanced Shunt Options"),
+		translate("Show Advanced Shunt Options"),
+		translate("DNS takeover, FakeDNS, health probe, and rule-set source settings (pre-configured for out-of-the-box use)."))
+	end
 end
+
+local function add_params_divider(key, title, desc, is_first)
+	if data.from ~= "simple_shunt" then return end
+	local d = s:taboption("params", DummyValue, key, "")
+	d.template = m:template_path("/cbi/section_divider")
+	d.divider_title = title
+	d.divider_desc = desc or ""
+	d.is_first = is_first
+end
+
+add_params_divider("_div_spl_core", translate("Core & Traffic Takeover"), translate("Shunt engine selection, full traffic/DNS takeover, and domestic Direct DNS"), true)
 
 if data.show_core_type then
 	local core_o = add_option(ListValue, "type", translate("Shunt Core"),
@@ -168,6 +187,8 @@ if current_node.type == "Xray" then
 	o:value("linear")
 end
 
+add_params_divider("_div_spl_probe", translate("FakeDNS & Health Check"), translate("Virtual IP acceleration and ordered backup node probe parameters"), false)
+
 o = add_option(Flag, "fakedns", '<a style="color:#FF8C00">FakeDNS</a>' .. " " .. translate("Main switch"),
 	translate("Use FakeDNS work in the domain that proxy.") .. "<br>" ..
 	translate("Suitable scenarios for let the node servers get the target domain names."))
@@ -198,6 +219,8 @@ if current_node.type ~= "Xray" then
 	o.default = tostring(simple_util.DEFAULT_FAILBACK_TOLERANCE)
 	o.placeholder = tostring(simple_util.DEFAULT_FAILBACK_TOLERANCE)
 
+	add_params_divider("_div_spl_rs", translate("Rule Set & Group"), translate("Remote rule-set mirror source, auto-refresh interval, and rule group binding"), false)
+
 	o = add_option(Value, "ruleset_url_base", translate("Rule Set Source"),
 		translate("Source used to resolve built-in rule set identifiers from MetaCubeX/meta-rules-dat."))
 	for _, b in ipairs(simple_util.RULESET_URL_BASES) do
@@ -212,6 +235,9 @@ if current_node.type ~= "Xray" then
 	o.placeholder = simple_util.DEFAULT_UPDATE_INTERVAL
 end
 
+if current_node.type == "Xray" then
+	add_params_divider("_div_spl_rs", translate("Rule Group"), translate("Bind this Simple Shunt node to a specific rule group"), false)
+end
 local shunt_group = add_option(Value, "shunt_group", translate("Shunt Rule Group"))
 shunt_group:value("", translate("default"))
 for k, _ in pairs(groups) do

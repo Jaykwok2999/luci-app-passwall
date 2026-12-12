@@ -4,10 +4,11 @@ api.set_default_cbi()
 local datatypes = api.datatypes
 
 m = Map()
-m.redirect = api.url("rule")
+m.redirect = api.url("rule") .. "?tab=shunt_rules"
 
 if not arg[1] or not m:get(arg[1]) then
 	luci.http.redirect(m.redirect)
+	return m
 end
 
 function m.on_before_save(self)
@@ -114,22 +115,7 @@ network:value("tcp,udp", "TCP UDP")
 network:value("tcp", "TCP")
 network:value("udp", "UDP")
 
-local mac_t = {}
-api.sys.net.mac_hints(function(e, t)
-	mac_t[#mac_t + 1] = {
-		ip = t,
-		mac = e
-	}
-end)
-table.sort(mac_t, function(a, b)
-	if #a.ip < #b.ip then
-		return true
-	elseif #a.ip == #b.ip then
-		return a.ip < b.ip
-	end
-	return false
-end)
-
+local lan_devs = api.get_lan_devices()
 source = s:option(DynamicList, "source", translate("Source"))
 source.description = "<ul><li>" .. translate("Example:")
 .. "</li><li>" .. translate("MAC") .. ": 00:00:00:FF:FF:FF (" .. translate("Only support Sing-Box.") .. " 1.14+)"
@@ -138,8 +124,8 @@ source.description = "<ul><li>" .. translate("Example:")
 .. "</li><li>" .. translate("GeoIP") .. ": geoip:private"
 .. "</li></ul>"
 source.cast = "string"
-for _, key in ipairs(mac_t) do
-	source:value(key.mac, "%s (%s)" % { key.mac, key.ip })
+for _, dev in ipairs(lan_devs) do
+	source:value(dev.mac, dev.label)
 end
 source.cfgvalue = function(self, section)
 	local value

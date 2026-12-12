@@ -4,6 +4,9 @@ local api = map.api
 -%>
 <style>
 .pw-fo-wrap {
+	width: 100%;
+	flex: 1 1 100%;
+	grid-column: 1 / -1;
 	margin: 4px 0 14px 0;
 	border-radius: 10px;
 	border: 1px solid rgba(128, 128, 128, 0.24);
@@ -42,6 +45,11 @@ local api = map.api
 	background: rgba(34, 197, 94, 0.14);
 	border-color: rgba(34, 197, 94, 0.36);
 }
+.pw-fo-pill.is-optimal {
+	color: #1d4ed8;
+	background: rgba(37, 99, 235, 0.13);
+	border-color: rgba(37, 99, 235, 0.36);
+}
 .pw-fo-pill.is-switched {
 	color: #b45309;
 	background: rgba(245, 158, 11, 0.16);
@@ -52,11 +60,10 @@ local api = map.api
 	background: rgba(239, 68, 68, 0.14);
 	border-color: rgba(239, 68, 68, 0.36);
 }
-@media (prefers-color-scheme: dark) {
-	.pw-fo-pill.is-guarding { color: #4ade80; }
-	.pw-fo-pill.is-switched { color: #fbbf24; }
-	.pw-fo-pill.is-error { color: #f87171; }
-}
+html[data-darkmode="true"] .pw-fo-pill.is-guarding { color: #4ade80; }
+html[data-darkmode="true"] .pw-fo-pill.is-optimal { color: #60a5fa; }
+html[data-darkmode="true"] .pw-fo-pill.is-switched { color: #fbbf24; }
+html[data-darkmode="true"] .pw-fo-pill.is-error { color: #f87171; }
 .pw-fo-dot {
 	width: 8px;
 	height: 8px;
@@ -66,9 +73,13 @@ local api = map.api
 	flex-shrink: 0;
 }
 .pw-fo-pill.is-guarding .pw-fo-dot,
+.pw-fo-pill.is-optimal .pw-fo-dot,
 .pw-fo-pill.is-switched .pw-fo-dot {
 	box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.2);
 	animation: pwFoPulse 2s infinite;
+}
+.pw-fo-pill.is-optimal .pw-fo-dot {
+	box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.22);
 }
 .pw-fo-pill.is-switched .pw-fo-dot {
 	box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.24);
@@ -132,6 +143,31 @@ local api = map.api
 	border: 1px solid rgba(128, 128, 128, 0.28);
 	opacity: 0.88;
 }
+.pw-fo-rtt {
+	display: inline-flex;
+	align-items: center;
+	padding: 1px 6px;
+	border-radius: 999px;
+	font-size: 11px;
+	font-weight: 600;
+	line-height: 1.35;
+	white-space: nowrap;
+}
+.pw-fo-rtt.is-fast {
+	color: #15803d;
+	background: rgba(34, 197, 94, 0.15);
+}
+.pw-fo-rtt.is-mid {
+	color: #b45309;
+	background: rgba(245, 158, 11, 0.17);
+}
+.pw-fo-rtt.is-slow {
+	color: #b91c1c;
+	background: rgba(239, 68, 68, 0.15);
+}
+html[data-darkmode="true"] .pw-fo-rtt.is-fast { color: #4ade80; }
+html[data-darkmode="true"] .pw-fo-rtt.is-mid { color: #fbbf24; }
+html[data-darkmode="true"] .pw-fo-rtt.is-slow { color: #f87171; }
 .pw-fo-link-btn {
 	cursor: pointer;
 	font-size: 12px;
@@ -141,9 +177,7 @@ local api = map.api
 	padding: 0;
 	text-decoration: underline;
 }
-@media (prefers-color-scheme: dark) {
-	.pw-fo-link-btn { color: #60a5fa; }
-}
+html[data-darkmode="true"] .pw-fo-link-btn { color: #60a5fa; }
 .pw-fo-drawer {
 	margin-top: 10px;
 	padding-top: 10px;
@@ -158,7 +192,7 @@ local api = map.api
 	display: flex;
 	flex-wrap: wrap;
 	gap: 6px;
-	max-height: 185px;
+	max-height: 205px;
 	overflow-y: auto;
 }
 .pw-fo-chip {
@@ -228,16 +262,16 @@ local api = map.api
 				<span id="pw-fo-meta" class="pw-fo-meta"></span>
 			</div>
 			<div class="pw-fo-actions">
-				<input id="pw-fo-btn-probe" class="btn cbi-button cbi-button-apply" type="button" value="<%:Check Now%>" onclick="pwFoAction('probe')" style="display:none;" />
+				<input id="pw-fo-btn-probe" class="btn cbi-button cbi-button-apply" type="button" value="<%:Optimize Now%>" onclick="pwFoAction('probe')" style="display:none;" />
 				<input id="pw-fo-btn-restore" class="btn cbi-button cbi-button-reload" type="button" value="<%:Switch to Primary%>" onclick="pwFoAction('restore')" style="display:none;" />
-				<input id="pw-fo-btn-log" class="btn cbi-button" type="button" value="<%:Failover Log%>" onclick="pwFoToggleLog()" />
+				<input id="pw-fo-btn-log" class="btn cbi-button" type="button" value="<%:Smart Optimal Log%>" onclick="pwFoToggleLog()" />
 			</div>
 		</div>
 
 		<div class="pw-fo-grid">
 			<div class="pw-fo-card">
 				<div class="pw-fo-card-label">
-					<span><%:Primary Node%></span>
+					<span id="pw-fo-primary-title"><%:Primary Node%></span>
 					<span id="pw-fo-target-tag" class="pw-fo-tag" style="display:none;"></span>
 				</div>
 				<div id="pw-fo-main-node" class="pw-fo-card-val">-</div>
@@ -246,14 +280,17 @@ local api = map.api
 			<div class="pw-fo-card">
 				<div class="pw-fo-card-label">
 					<span><%:Current Active Node%></span>
-					<span id="pw-fo-active-tag" class="pw-fo-tag" style="display:none;"></span>
+					<span style="display:inline-flex;align-items:center;gap:5px;">
+						<span id="pw-fo-active-rtt" class="pw-fo-rtt" style="display:none;"></span>
+						<span id="pw-fo-active-tag" class="pw-fo-tag" style="display:none;"></span>
+					</span>
 				</div>
 				<div id="pw-fo-active-node" class="pw-fo-card-val">-</div>
 			</div>
 
 			<div class="pw-fo-card">
 				<div class="pw-fo-card-label">
-					<span><%:Backup Candidate Pool%></span>
+					<span><%:Candidate Node Pool%></span>
 					<button type="button" id="pw-fo-btn-preview" class="pw-fo-link-btn" onclick="pwFoTogglePreview()" style="display:none;"><%:Preview Pool%></button>
 				</div>
 				<div id="pw-fo-pool-summary" class="pw-fo-card-val">-</div>
@@ -268,11 +305,14 @@ local api = map.api
 		</div>
 
 		<div id="pw-fo-log-drawer" class="pw-fo-drawer" style="display:none;">
-			<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;">
-				<span class="pw-fo-drawer-hint" style="margin:0;"><%:Recent Failover Events%></span>
-				<button type="button" class="pw-fo-link-btn" onclick="pwFoLoadLog()"><%:Refresh%></button>
+			<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
+				<span class="pw-fo-drawer-hint" style="margin:0;"><%:Recent Smart Optimal Events%></span>
+				<span style="display:inline-flex;align-items:center;gap:10px;">
+					<button type="button" class="pw-fo-link-btn" onclick="pwFoLoadLog()"><%:Refresh%></button>
+					<a class="pw-fo-link-btn" href="<%=api.url('log')%>?type=failover"><%:Runtime Logs%> →</a>
+				</span>
 			</div>
-			<div id="pw-fo-log-content" class="pw-fo-log-box"><%:No failover events recorded yet.%></div>
+			<div id="pw-fo-log-content" class="pw-fo-log-box"><%:No Smart Optimal events recorded yet.%></div>
 		</div>
 	</div>
 </div>
@@ -286,7 +326,7 @@ local api = map.api
 	let previewOpen = false;
 	let logOpen = false;
 	let lastStatus = null;
-	let busyTimer = null;
+	let busyTimers = [];
 
 	function escHtml(s) {
 		return String(s == null ? "" : s)
@@ -306,6 +346,21 @@ local api = map.api
 		return '<a href="' + nodeCfgUrl + '/' + encodeURIComponent(id) + '">' + escHtml(remark || id) + '</a>';
 	}
 
+	function rttClass(ms, stage) {
+		if (stage === "fail") return "is-slow";
+		const n = Number(ms || 0);
+		if (n <= 0) return "";
+		if (n < 130) return "is-fast";
+		if (n <= 280) return "is-mid";
+		return "is-slow";
+	}
+
+	function fmtDuration(sec) {
+		const n = Number(sec || 0);
+		if (n >= 60 && n % 60 === 0) return (n / 60) + "m";
+		return n + "s";
+	}
+
 	function isFailoverTabVisible() {
 		const panel = document.getElementById("pw-failover-panel");
 		if (!panel) return false;
@@ -315,24 +370,36 @@ local api = map.api
 	function updatePanel(res) {
 		if (!res) return;
 		lastStatus = res;
+		const isOptimal = (res.strategy === "optimal");
 		const pill = document.getElementById("pw-fo-pill");
 		const stateText = document.getElementById("pw-fo-state-text");
 		const meta = document.getElementById("pw-fo-meta");
 		const btnProbe = document.getElementById("pw-fo-btn-probe");
 		const btnRestore = document.getElementById("pw-fo-btn-restore");
+		const primaryTitle = document.getElementById("pw-fo-primary-title");
 		const mainNodeEl = document.getElementById("pw-fo-main-node");
 		const targetTag = document.getElementById("pw-fo-target-tag");
 		const activeNodeEl = document.getElementById("pw-fo-active-node");
+		const activeRttEl = document.getElementById("pw-fo-active-rtt");
 		const activeTag = document.getElementById("pw-fo-active-tag");
 		const poolSummary = document.getElementById("pw-fo-pool-summary");
 		const btnPreview = document.getElementById("pw-fo-btn-preview");
 		const lastLogEl = document.getElementById("pw-fo-lastlog");
+
+		if (primaryTitle) {
+			primaryTitle.textContent = isOptimal ? "<%:Initial Seed Node%>" : "<%:Primary Node%>";
+		}
 
 		pill.className = "pw-fo-pill";
 		if (res.running) {
 			if (res.last_result === "2") {
 				pill.classList.add("is-error");
 				stateText.textContent = "<%:Network Unreachable%>";
+			} else if (isOptimal) {
+				pill.classList.add(res.is_switched ? "is-optimal" : "is-guarding");
+				stateText.textContent = res.is_switched
+					? "<%:Smart Optimal Active · Switched to Better Node%>"
+					: "<%:Smart Optimal Active · Optimal Node Online%>";
 			} else if (res.is_switched) {
 				pill.classList.add("is-switched");
 				stateText.textContent = "<%:Failover Active · Backup Takeover%>";
@@ -345,19 +412,30 @@ local api = map.api
 		}
 
 		const metaParts = [];
+		if (res.strategy_label) {
+			metaParts.push(res.strategy_label);
+		}
 		if (res.running && res.interval) {
-			metaParts.push("<%:Interval%>: " + res.interval + "s");
+			metaParts.push("<%:Health%>: " + fmtDuration(res.interval));
+		}
+		if (res.running && isOptimal && res.opt_interval) {
+			metaParts.push("<%:Optimal%>: " + fmtDuration(res.opt_interval));
 		}
 		if (res.last_check) {
 			metaParts.push("<%:Last Check%>: " + res.last_check);
 		}
 		meta.textContent = metaParts.join(" · ");
 
+		if (btnProbe && !btnProbe.disabled) {
+			btnProbe.value = isOptimal ? "<%:Optimize Now%>" : "<%:Check Now%>";
+		}
 		btnProbe.style.display = res.running ? "" : "none";
 		btnRestore.style.display = (res.running && res.is_switched && res.main_node_id) ? "" : "none";
 
 		if (res.main_node_id) {
 			mainNodeEl.innerHTML = renderNodeLink(res.main_node_id, res.main_node_remark);
+		} else if (res.main_node_hint && res.main_node_hint_url) {
+			mainNodeEl.innerHTML = '<a href="' + escHtml(res.main_node_hint_url) + '" style="color:#2563eb;text-decoration:underline;">' + escHtml(res.main_node_hint) + ' →</a>';
 		} else {
 			mainNodeEl.textContent = res.main_node_hint || "<%:None selected%>";
 		}
@@ -369,10 +447,23 @@ local api = map.api
 			targetTag.style.display = "none";
 		}
 
+		const actRtt = Number(res.active_rtt || 0);
+		if (res.running && actRtt > 0) {
+			activeRttEl.className = "pw-fo-rtt " + rttClass(actRtt, "http");
+			activeRttEl.textContent = actRtt + " ms";
+			activeRttEl.style.display = "";
+		} else {
+			activeRttEl.style.display = "none";
+		}
+
 		if (res.running && res.active_node_id) {
 			activeNodeEl.innerHTML = renderNodeLink(res.active_node_id, res.active_node_remark);
 			activeTag.style.display = "";
-			activeTag.textContent = res.is_switched ? "<%:Backup Node%>" : "<%:Primary Node%>";
+			if (isOptimal) {
+				activeTag.textContent = res.is_switched ? "<%:Optimal Switched%>" : "<%:Active Optimal%>";
+			} else {
+				activeTag.textContent = res.is_switched ? "<%:Backup Node%>" : "<%:Primary Node%>";
+			}
 		} else if (res.global_running && res.main_node_id) {
 			activeNodeEl.innerHTML = renderNodeLink(res.main_node_id, res.main_node_remark);
 			activeTag.style.display = "none";
@@ -407,8 +498,8 @@ local api = map.api
 		}
 		drawer.style.display = "";
 		hintEl.textContent = res.running
-			? "<%:Ordered priority list. Click any candidate node below to hot-switch immediately without restarting service:%>"
-			: "<%:Ordered priority list based on saved configuration:%>";
+			? "<%:Ranked by latest probe latency when available. Click any candidate node below to hot-switch immediately without restarting service:%>"
+			: "<%:Candidate node pool based on saved configuration:%>";
 
 		let html = "";
 		res.backup_preview.forEach(function(item, idx) {
@@ -417,9 +508,17 @@ local api = map.api
 			const clickAttr = res.running
 				? ' onclick="pwFoSwitchNode(\'' + escJsAttr(item.id) + '\', \'' + escJsAttr(item.remark) + '\')"'
 				: '';
+			let rttBadge = "";
+			const ms = Number(item.rtt || 0);
+			if (ms > 0) {
+				rttBadge = '<span class="pw-fo-rtt ' + rttClass(ms, item.rtt_stage) + '">' + ms + 'ms</span>';
+			} else if (item.rtt_stage === "fail") {
+				rttBadge = '<span class="pw-fo-rtt is-slow"><%:Timeout%></span>';
+			}
 			html += '<span class="' + cls + '"' + clickAttr + ' title="' + escHtml(item.remark) + '">'
 				+ '<span class="pw-fo-chip-idx">#' + (idx + 1) + '</span>'
 				+ '<span>' + escHtml(item.remark) + '</span>'
+				+ rttBadge
 				+ '</span>';
 		});
 		if (res.backup_count > res.backup_preview.length) {
@@ -445,7 +544,7 @@ local api = map.api
 		const box = document.getElementById("pw-fo-log-content");
 		XHR.get(actionUrl, { act: "log" }, function(x, res) {
 			if (x && x.status === 200 && res) {
-				box.textContent = (res.log && res.log.trim() !== "") ? res.log : "<%:No failover events recorded yet.%>";
+				box.textContent = (res.log && res.log.trim() !== "") ? res.log : "<%:No Smart Optimal events recorded yet.%>";
 				box.scrollTop = box.scrollHeight;
 			}
 		});
@@ -462,21 +561,27 @@ local api = map.api
 		const btnProbe = document.getElementById("pw-fo-btn-probe");
 		const btnRestore = document.getElementById("pw-fo-btn-restore");
 		const targetBtn = act === "restore" ? btnRestore : btnProbe;
-		const origVal = targetBtn ? targetBtn.value : "";
 		if (targetBtn) {
 			targetBtn.disabled = true;
 			targetBtn.value = "<%:Processing...%>";
 		}
 		XHR.get(actionUrl, { act: act }, function() {
-			if (busyTimer) clearTimeout(busyTimer);
-			busyTimer = setTimeout(function() {
-				if (targetBtn) {
-					targetBtn.disabled = false;
-					targetBtn.value = origVal;
-				}
-				pollStatus();
-				if (logOpen) window.pwFoLoadLog();
-			}, act === "restore" ? 2600 : 2200);
+			busyTimers.forEach(clearTimeout);
+			busyTimers = [];
+			const delays = act === "probe" ? [2000, 4200, 6800] : [2500];
+			delays.forEach(function(ms, i) {
+				busyTimers.push(setTimeout(function() {
+					if (i === delays.length - 1 && targetBtn) {
+						targetBtn.disabled = false;
+						const isOptimal = lastStatus && lastStatus.strategy === "optimal";
+						targetBtn.value = act === "restore"
+							? "<%:Switch to Primary%>"
+							: (isOptimal ? "<%:Optimize Now%>" : "<%:Check Now%>");
+					}
+					pollStatus();
+					if (logOpen) window.pwFoLoadLog();
+				}, ms));
+			});
 		});
 	};
 
@@ -487,48 +592,8 @@ local api = map.api
 			setTimeout(function() {
 				pollStatus();
 				if (logOpen) window.pwFoLoadLog();
-			}, 2600);
+			}, 2500);
 		});
-	};
-
-	window.pwFailoverBatchKey = function(cbid, mode) {
-		const container = document.getElementById(cbid + ".selected");
-		const data = window.dl_dropdown_data && window.dl_dropdown_data[cbid];
-		if (!container || !data) return;
-
-		if (mode === "clear") {
-			const items = Array.from(container.querySelectorAll(".dl-selected-item"));
-			if (items.length === 0) return;
-			if (!confirm("<%:Clear all nodes in the manual backup list?%>")) return;
-			items.forEach(el => el.remove());
-			if (typeof dl_update_hidden === "function") dl_update_hidden(cbid);
-			return;
-		}
-
-		const kw = prompt("<%:Please enter the node keyword, pay attention to distinguish between spaces, uppercase and lowercase.%>", "");
-		if (!kw) return;
-
-		if (mode === "add") {
-			const ungrouped = Array.isArray(data.ungrouped) ? data.ungrouped : [];
-			const groups = (data.groups && typeof data.groups === "object" && !Array.isArray(data.groups)) ? Object.values(data.groups) : [];
-			const allItems = ungrouped.concat(...groups);
-			allItems.forEach(function(item) {
-				if (item && item.key && item.label && item.label.indexOf(kw) !== -1) {
-					if (typeof dl_add_item === "function") {
-						dl_add_item(cbid, item.key, item.label);
-					}
-				}
-			});
-		} else if (mode === "remove") {
-			Array.from(container.querySelectorAll(".dl-selected-item")).forEach(function(el) {
-				const lbl = el.querySelector(".dl-selected-label");
-				const txt = lbl ? lbl.textContent : "";
-				if (txt.indexOf(kw) !== -1) {
-					el.remove();
-				}
-			});
-			if (typeof dl_update_hidden === "function") dl_update_hidden(cbid);
-		}
 	};
 
 	document.addEventListener("DOMContentLoaded", function() {
