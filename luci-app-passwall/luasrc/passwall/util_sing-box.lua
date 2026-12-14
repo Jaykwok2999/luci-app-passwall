@@ -46,13 +46,22 @@ local KNOWN_DOH_IPS = {
 	["dns.google"] = "8.8.8.8",
 	["dns64.dns.google"] = "8.8.8.8",
 	["dns.quad9.net"] = "9.9.9.9",
-	["doh.opendns.com"] = "208.67.222.222",
+	["doh.opendns.com"] = "146.112.41.2",
+	["dns.opendns.com"] = "208.67.222.222",
 	["dns.adguard-dns.com"] = "94.140.14.14",
 	["dns.adguard.com"] = "94.140.14.14",
+	["unfiltered.adguard-dns.com"] = "94.140.14.140",
+	["freedns.controld.com"] = "76.76.2.11",
+	["p0.freedns.controld.com"] = "76.76.2.11",
+	["p1.freedns.controld.com"] = "76.76.2.11",
+	["p2.freedns.controld.com"] = "76.76.2.11",
+	["p3.freedns.controld.com"] = "76.76.2.11",
+	["dns.mullvad.net"] = "194.242.2.2",
 	["dns.alidns.com"] = "223.5.5.5",
 	["doh.pub"] = "1.12.12.12",
 	["dot.pub"] = "1.12.12.12",
 	["doh.360.cn"] = "101.226.4.6",
+	["dot.360.cn"] = "101.226.4.6",
 }
 
 local function get_log_level(s)
@@ -1260,6 +1269,7 @@ function gen_config(var)
 	local redir_port = var["redir_port"]
 	local local_socks_address = var["local_socks_address"] or "0.0.0.0"
 	local local_socks_port = var["local_socks_port"]
+	local local_socks_mixed = var["local_socks_mixed"]
 	local local_socks_username = var["local_socks_username"]
 	local local_socks_password = var["local_socks_password"]
 	local local_http_address = var["local_http_address"] or "0.0.0.0"
@@ -1399,7 +1409,7 @@ function gen_config(var)
 
 		if local_socks_port then
 			local inbound = {
-				type = "socks",
+				type = (local_socks_mixed == "1") and "mixed" or "socks",
 				tag = "socks-in",
 				listen = local_socks_address,
 				listen_port = tonumber(local_socks_port),
@@ -1487,6 +1497,7 @@ function gen_config(var)
 				return nil
 			end
 			if section[".type"] == "socks" then
+				local use_auth = (section.enable_auth == "1" and section.username and section.username ~= "" and section.password and section.password ~= "")
 				return {
 					[".name"] = section[".name"],
 					remarks = "socks[%s]" % section.port,
@@ -1494,6 +1505,8 @@ function gen_config(var)
 					protocol = "socks",
 					address = "127.0.0.1",
 					port = section.port,
+					username = use_auth and section.username or nil,
+					password = use_auth and section.password or nil,
 					uot = section.uot or "1"
 				}
 			end
@@ -1550,7 +1563,7 @@ function gen_config(var)
 				type = "urltest",
 				tag = urltest_tag,
 				outbounds = valid_nodes,
-				url = _node.urltest_url or "https://www.gstatic.com/generate_204",
+				url = api.get_probe_url(),
 				interval = (api.format_go_time(_node.urltest_interval) ~= "0s") and api.format_go_time(_node.urltest_interval) or "3m",
 				tolerance = (_node.urltest_tolerance and tonumber(_node.urltest_tolerance) > 0) and tonumber(_node.urltest_tolerance) or 50,
 				idle_timeout = (api.format_go_time(_node.urltest_idle_timeout) ~= "0s") and api.format_go_time(_node.urltest_idle_timeout) or "30m",
@@ -1825,23 +1838,74 @@ function gen_config(var)
 				detour = default_outTag,
 			}
 
+			local function parse_dot_doq_spec(raw, fallback_port)
+				local s = api.trim(tostring(raw or "")):gsub("^tls://", ""):gsub("^quic://", ""):gsub("/.*$", "")
+				local main_part, bind_ip = s:match("^([^,]+),(.+)$")
+				if not main_part then main_part = s end
+				if bind_ip then bind_ip = api.trim(bind_ip):gsub("^%[", ""):gsub("%]$", "") end
+				local host, port_str
+				if main_part:sub(1, 1) == "[" then
+					host, port_str = main_part:match("^%[([^%]]+)%][:#]?(%d*)$")
+				else
+					local colon_cnt = select(2, main_part:gsub(":", ""))
+					if main_part:find("#") then
+						host, port_str = main_part:match("^([^#]+)#(%d+)$")
+					elseif colon_cnt == 1 then
+						host, port_str = main_part:match("^([^:]+):(%d+)$")
+					end
+				end
+				host = api.trim(host or main_part)
+				local pnum = tonumber(port_str) or tonumber(fallback_port) or 853
+				return host, pnum, (bind_ip and bind_ip ~= "" and bind_ip or nil)
+			end
+
+			local function bind_encrypted_dns_hostname(hostname, explicit_ip)
+				if not hostname or hostname == "" or api.is_ip(hostname) or not api.datatypes.hostname(hostname) then
+					return
+				end
+				local rip = explicit_ip or KNOWN_DOH_IPS[hostname:lower()]
+				if rip then
+					if not hosts_predefined then hosts_predefined = {} end
+					hosts_predefined[hostname] = rip
+					remote_server_domain_resolver = "hosts"
+				elseif default_outTag and default_outTag ~= "direct" and default_outTag ~= "block" and not api.is_local_ip(hostname) then
+					table.insert(dns.servers, {
+						tag = "remote_bootstrap",
+						type = "tcp",
+						server = api.is_returnhome_mode() and "223.5.5.5" or "1.1.1.1",
+						server_port = 53,
+						detour = default_outTag,
+					})
+					remote_server_domain_resolver = "remote_bootstrap"
+				else
+					GLOBAL.DNS_HOSTNAME[hostname] = true
+					remote_server_domain_resolver = "direct"
+				end
+			end
+
 			if remote_dns_udp_server then
-				local server_port = tonumber(remote_dns_udp_port) or 53
-				remote_server.type = "udp"
-				remote_server.server = remote_dns_udp_server
-				remote_server.server_port = server_port
 				if remote_dns_quic then
+					local q_host, q_port, q_ip = parse_dot_doq_spec(remote_dns_udp_server, tonumber(remote_dns_udp_port) or 853)
 					remote_server.type = "quic"
-					remote_server.server_port = tonumber(remote_dns_udp_port) or 853
+					remote_server.server = q_host
+					remote_server.server_port = q_port
+					bind_encrypted_dns_hostname(q_host, q_ip)
+				else
+					remote_server.type = "udp"
+					remote_server.server = remote_dns_udp_server
+					remote_server.server_port = tonumber(remote_dns_udp_port) or 53
 				end
 			elseif remote_dns_tcp_server then
-				local server_port = tonumber(remote_dns_tcp_port) or 53
-				remote_server.type = "tcp"
-				remote_server.server = remote_dns_tcp_server
-				remote_server.server_port = server_port
 				if remote_dns_tls then
+					local t_host, t_port, t_ip = parse_dot_doq_spec(remote_dns_tcp_server, tonumber(remote_dns_tcp_port) or 853)
 					remote_server.type = "tls"
-					remote_server.server_port = tonumber(remote_dns_tcp_port) or 853
+					remote_server.server = t_host
+					remote_server.server_port = t_port
+					bind_encrypted_dns_hostname(t_host, t_ip)
+				else
+					remote_server.type = "tcp"
+					remote_server.server = remote_dns_tcp_server
+					remote_server.server_port = tonumber(remote_dns_tcp_port) or 53
 				end
 			elseif remote_dns_doh then
 				local _a = api.parseDoH(remote_dns_doh)
@@ -1864,7 +1928,7 @@ function gen_config(var)
 							table.insert(dns.servers, {
 								tag = "remote_bootstrap",
 								type = "tcp",
-								server = "1.1.1.1",
+								server = api.is_returnhome_mode() and "223.5.5.5" or "1.1.1.1",
 								server_port = 53,
 								detour = default_outTag,
 							})
@@ -1938,10 +2002,11 @@ function gen_config(var)
 					local has_direct_boot_srv = false
 					local function ensure_direct_bootstrap_srv()
 						if has_direct_boot_srv then return end
-						local boot_raw = (bootstrap_dns_server and bootstrap_dns_server ~= "") and bootstrap_dns_server or "223.5.5.5"
+						local def_boot = api.is_returnhome_mode() and "1.1.1.1" or "223.5.5.5"
+						local boot_raw = (bootstrap_dns_server and bootstrap_dns_server ~= "") and bootstrap_dns_server or def_boot
 						local boot_addr, boot_port = boot_raw:match("^([^#]+)#(%d+)$")
 						if not boot_addr then boot_addr, boot_port = boot_raw, "53" end
-						if boot_addr:find("^127%.") or boot_addr == "::1" or boot_addr == "0.0.0.0" then boot_addr, boot_port = "223.5.5.5", "53" end
+						if boot_addr:find("^127%.") or boot_addr == "::1" or boot_addr == "0.0.0.0" then boot_addr, boot_port = def_boot, "53" end
 						table.insert(dns.servers, {
 							tag = "direct_bootstrap",
 							type = "udp",
@@ -2340,8 +2405,9 @@ function gen_config(var)
 
 	local http_clients
 	if outbounds then
-		local proxy_tag = COMMON.ruleset_download_tag or COMMON.default_outbound_tag
-		if not proxy_tag or proxy_tag == "block" or proxy_tag == "direct" then  -- 如默认节点是特殊节点，则选一个可用节点作为出口(urltest优先)
+		local force_direct_rs = (COMMON.ruleset_download_tag == "direct") or api.is_returnhome_mode()
+		local proxy_tag = force_direct_rs and "direct" or (COMMON.ruleset_download_tag or COMMON.default_outbound_tag)
+		if not force_direct_rs and (not proxy_tag or proxy_tag == "block" or proxy_tag == "direct") then  -- 如默认节点是特殊节点，则选一个可用节点作为出口(urltest优先)
 			local first_node
 			for _, v in ipairs(outbounds) do
 				if v.type == "urltest" or (not v["_flag_proxy_tag"] and v["_id"] and v.server and (v.server_port or v.server_ports)) then
@@ -2356,16 +2422,17 @@ function gen_config(var)
 				proxy_tag = first_node
 			end
 		end
-		local has_proxy_outbound = (proxy_tag ~= nil and proxy_tag ~= "" and proxy_tag ~= "direct" and proxy_tag ~= "block")
+		local has_proxy_outbound = (not force_direct_rs) and (proxy_tag ~= nil and proxy_tag ~= "" and proxy_tag ~= "direct" and proxy_tag ~= "block")
 		if not has_proxy_outbound then
 			proxy_tag = "direct"
 		end
 		if route.rule_set then
-			local gh_proxy = not has_proxy_outbound and (api.uci_get_c("@global_rules[0]", "gh_proxy_url") or "") or nil
-			local simple_util = not has_proxy_outbound and require("luci.passwall.util_simple_shunt") or nil
+			local is_rh_direct = api.is_returnhome_mode()
+			local gh_proxy = ""
+			local simple_util = (not has_proxy_outbound and not is_rh_direct) and require("luci.passwall.util_simple_shunt") or nil
 			for _, rs in ipairs(route.rule_set) do
 				if rs.type == "remote" then
-					if not has_proxy_outbound and rs.url and simple_util then
+					if not has_proxy_outbound and not is_rh_direct and rs.url and simple_util then
 						rs.url = simple_util.rewrite_direct_ruleset_url(rs.url, gh_proxy)
 					end
 					if version_ge_1_14_0 then
@@ -2480,6 +2547,7 @@ end
 function gen_proto_config(var)
 	local local_socks_address = var["local_socks_address"] or "0.0.0.0"
 	local local_socks_port = var["local_socks_port"]
+	local local_socks_mixed = var["local_socks_mixed"]
 	local local_socks_username = var["local_socks_username"]
 	local local_socks_password = var["local_socks_password"]
 	local local_http_address = var["local_http_address"] or "0.0.0.0"
@@ -2522,7 +2590,7 @@ function gen_proto_config(var)
 
 	if local_socks_address and local_socks_port then
 		local inbound = {
-			type = "socks",
+			type = (local_socks_mixed == "1") and "mixed" or "socks",
 			tag = "socks-in",
 			listen = local_socks_address,
 			listen_port = tonumber(local_socks_port),

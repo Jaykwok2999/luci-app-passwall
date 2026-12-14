@@ -26,20 +26,13 @@ test_url() {
 
 test_proxy() {
 	result=0
-	status=$(test_url "https://www.gstatic.com/generate_204" ${retry_num} ${connect_timeout})
+	status=$(test_url "$(get_probe_url)" ${retry_num} ${connect_timeout})
 	if [ "$status" = "200" ]; then
 		result=0
+	elif check_wan_connectivity; then
+		result=1
 	else
-		status2=$(test_url "https://www.baidu.com" ${retry_num} ${connect_timeout})
-		if [ "$status2" = "200" ]; then
-			result=1
-		else
-			result=2
-			ping -c 3 -W 1 223.5.5.5 > /dev/null 2>&1
-			[ $? -eq 0 ] && {
-				result=1
-			}
-		fi
+		result=2
 	fi
 	echo $result
 }
@@ -49,7 +42,9 @@ url_test_node() (
 	local node_id=$1
 	local test_flag="url_test_${node_id}_$$"
 	local _address _port curlx _username _password _tmp_port probeUrl
+	local _sec_type=$(config_get_type "$node_id")
 	local _type=$(config_n_get "$node_id" type | tr 'A-Z' 'a-z')
+	[ "$_sec_type" = "socks" ] && _type="socks"
 	local _proto=$(config_n_get "$node_id" protocol)
 	local _use_live_global=0
 
@@ -57,16 +52,25 @@ url_test_node() (
 	[ -n "${_type}" ] && {
 		if [ "${_type}" = "socks" ]; then
 			# 防止socks节点密码包含 #、% 等字符，将地址和认证信息分开传递
-			_address=$(config_n_get "$node_id" address)
-			_port=$(config_n_get "$node_id" port)
+			if [ "$_sec_type" = "socks" ]; then
+				_address="127.0.0.1"
+				_port=$(config_n_get "$node_id" port)
+				if [ "$(config_n_get "$node_id" enable_auth 0)" = "1" ]; then
+					_username=$(config_n_get "$node_id" username)
+					_password=$(config_n_get "$node_id" password)
+				fi
+			else
+				_address=$(config_n_get "$node_id" address)
+				_port=$(config_n_get "$node_id" port)
+				_username=$(config_n_get "$node_id" username)
+				_password=$(config_n_get "$node_id" password)
+			fi
 			[ -n "$_address" ] && [ -n "$_port" ] || { echo 0; return 1; }
 			case "$_address" in
 				\[*\]) ;;
 				*:*) _address="[$_address]" ;;
 			esac
 			curlx="socks5h://${_address}:${_port}"
-			_username=$(config_n_get "$node_id" username)
-			_password=$(config_n_get "$node_id" password)
 			[ -n "${_username}" ] && [ -n "${_password}" ] && set -- --proxy-user "${_username}:${_password}"
 		elif [ "$_proto" = "_shunt" ] || [ "$_proto" = "_urltest" ] || [ "$_proto" = "_balancing" ] || [ "$_proto" = "_iface" ]; then
 			# 若被测分流/策略组正是当前运行中的全局出站，直接复用已就绪的本地全局 Socks 端口，零重复进程且免去规则集冷启动等待
@@ -121,17 +125,7 @@ url_test_node() (
 				exec 8>&-
 			fi
 		fi
-		probeUrl=$(config_n_get @global_other[0] url_test_url https://www.gstatic.com/generate_204)
-		if [ "$_proto" = "_shunt" ]; then
-			case "$probeUrl" in
-				*miui.com*|*hicloud.com*|*://*.cn/*|*://*.cn)
-					probeUrl=$(config_n_get "$node_id" health_check_url https://www.gstatic.com/generate_204)
-					case "$probeUrl" in
-						*miui.com*|*hicloud.com*|*://*.cn/*|*://*.cn|"") probeUrl="https://www.gstatic.com/generate_204" ;;
-					esac
-					;;
-			esac
-		fi
+		probeUrl=$(get_probe_url)
 		# 预热代理链路，减轻首次请求的冷启动影响，提高部分节点的测试成功率和延迟稳定性
 		curl --connect-timeout 3 --max-time 5 -o /dev/null -I -sk -A 'Mozilla/5.0' "$@" -x "$curlx" "$probeUrl" >/dev/null 2>&1
 		result=$(curl --connect-timeout 3 --max-time 5 -o /dev/null -I -sk -A 'Mozilla/5.0' -w "%{http_code}:%{time_pretransfer}:%{time_starttransfer}" "$@" -x "$curlx" "${probeUrl}") || result=0

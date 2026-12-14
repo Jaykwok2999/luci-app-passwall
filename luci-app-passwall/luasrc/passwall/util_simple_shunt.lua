@@ -5,7 +5,9 @@ module("luci.passwall.util_simple_shunt", package.seeall)
 local api = require "luci.passwall.api"
 local datatypes = api.datatypes
 
-DEFAULT_RULESET_BASE = "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo"
+OFFICIAL_RULESET_BASE = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo"
+MIRROR_RULESET_BASE = "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo"
+DEFAULT_RULESET_BASE = "auto"
 DEFAULT_FALLBACK_GH_PROXY = "https://gh-proxy.org/"
 DEFAULT_HEALTH_URL = "https://www.gstatic.com/generate_204"
 DEFAULT_HEALTH_INTERVAL = "3m"
@@ -13,6 +15,7 @@ DEFAULT_FAILBACK_TOLERANCE = 30000
 DEFAULT_UPDATE_INTERVAL = "1d"
 
 RULESET_URL_BASES = {
+	{ key = "auto", label = "Auto (GitHub Raw when proxied, jsDelivr CDN when direct)" },
 	{ key = "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo", label = "jsDelivr CDN" },
 	{ key = "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo", label = "jsDelivr CDN (Fastly)" },
 	{ key = "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo", label = "jsDelivr CDN (Cloudflare)" },
@@ -110,6 +113,7 @@ SIMPLE_RULE_SETS = {
 	{ key = "geosite/douyin", label = "GeoSite · douyin", group = "Mainland China" },
 	{ key = "geosite/iqiyi", label = "GeoSite · iqiyi", group = "Mainland China" },
 	{ key = "geosite/youku", label = "GeoSite · youku", group = "Mainland China" },
+	{ key = "geosite/netease", label = "GeoSite · netease (NetEase / 163 Music)", group = "Mainland China" },
 
 	-- GeoIP Services
 	{ key = "geoip/cn", label = "GeoIP · cn (China)", group = "GeoIP · Services" },
@@ -211,6 +215,38 @@ DEFAULT_PRESETS = {
 	},
 }
 
+RETURNHOME_PRESETS = {
+	{
+		id = "spl_rh_lan",
+		remarks = "局域网直连",
+		enabled = "1",
+		rule_sets = { "geosite/private", "geoip/private" },
+		node = "_direct",
+	},
+	{
+		id = "spl_rh_bt",
+		remarks = "BT 直连防跑家宽",
+		enabled = "1",
+		protocol = "bittorrent",
+		node = "_direct",
+	},
+	{
+		id = "spl_rh_media",
+		remarks = "国内影音与音乐解锁",
+		enabled = "1",
+		rule_sets = { "geosite/bilibili", "geosite/iqiyi", "geosite/youku", "geosite/douyin", "geosite/netease", "geosite/tencent" },
+		domains = { "full:connect.rom.miui.com" },
+		node = "_default",
+	},
+	{
+		id = "spl_rh_cn",
+		remarks = "国内常规网站与 IP",
+		enabled = "1",
+		rule_sets = { "geosite/geolocation-cn", "geosite/cn", "geoip/cn" },
+		node = "_default",
+	},
+}
+
 SINGLETON_ID = "simpleshunt"
 
 function is_simple_shunt(node)
@@ -221,8 +257,81 @@ function normalize_group(g)
 	return ""
 end
 
--- Check which built-in presets are missing (matches by preset section ID or preset remark)
-function get_missing_default_presets()
+function get_active_scenario_presets(force_mode)
+	local is_rh = (force_mode == "returnhome") or (force_mode ~= "outbound" and api.is_returnhome_mode())
+	return is_rh and RETURNHOME_PRESETS or DEFAULT_PRESETS
+end
+
+-- Check whether existing rules are purely untouched built-in presets of a given list
+local function rules_match_only_builtin(preset_list)
+	local allowed_ids, allowed_rmks = {}, {}
+	for _, p in ipairs(preset_list) do
+		allowed_ids[p.id] = p
+		allowed_rmks[p.remarks] = p
+	end
+	local count = 0
+	local all_builtin = true
+	api.uci:foreach(api.c_config, "simple_shunt_rule", function(r)
+		count = count + 1
+		local p = allowed_ids[r[".name"]] or allowed_rmks[r.remarks or ""]
+		if not p then
+			all_builtin = false
+			return false
+		end
+		if (r.node and r.node ~= (p.node or "_default"))
+			or r.proxy_tag or r.fallback_nodes or r.rule_set_urls or r.ip_cidrs or r.sources or r.port or r.invert == "1" then
+			all_builtin = false
+			return false
+		end
+	end)
+	return all_builtin, count
+end
+
+function write_preset_rule(uci, cfg, uid, p)
+	uci:section(cfg, "simple_shunt_rule", uid)
+	uci:set(cfg, uid, "enabled", p.enabled or "1")
+	uci:set(cfg, uid, "remarks", p.remarks)
+	if p.rule_sets and #p.rule_sets > 0 then
+		uci:set_list(cfg, uid, "rule_sets", p.rule_sets)
+	end
+	if p.domains and #p.domains > 0 then
+		uci:set_list(cfg, uid, "domains", p.domains)
+	end
+	if p.protocol and p.protocol ~= "" then
+		uci:set(cfg, uid, "protocol", p.protocol)
+	end
+	uci:set(cfg, uid, "node", p.node or "_default")
+end
+
+-- Auto-switch untouched built-in presets when global network_mode flips between outbound and returnhome
+function sync_presets_for_scenario(target_mode, force_replace)
+	local uci = api.uci
+	local cfg = api.c_config
+	local want_rh = (target_mode == "returnhome")
+	local src_presets = want_rh and DEFAULT_PRESETS or RETURNHOME_PRESETS
+	local dst_presets = want_rh and RETURNHOME_PRESETS or DEFAULT_PRESETS
+	if not force_replace then
+		local pure_src, cnt = rules_match_only_builtin(src_presets)
+		if not pure_src and cnt > 0 then
+			return false
+		end
+	end
+	local rm_ids = {}
+	uci:foreach(cfg, "simple_shunt_rule", function(r)
+		rm_ids[#rm_ids + 1] = r[".name"]
+	end)
+	for _, rid in ipairs(rm_ids) do
+		uci:delete(cfg, rid)
+	end
+	for _, p in ipairs(dst_presets) do
+		write_preset_rule(uci, cfg, p.id, p)
+	end
+	return true
+end
+
+-- Check which built-in presets of the active scenario are missing
+function get_missing_default_presets(force_mode)
+	local active_presets = get_active_scenario_presets(force_mode)
 	local existing_ids = {}
 	local existing_remarks = {}
 	api.uci_foreach_c("simple_shunt_rule", function(r)
@@ -230,7 +339,7 @@ function get_missing_default_presets()
 		if r.remarks and r.remarks ~= "" then existing_remarks[r.remarks] = true end
 	end)
 	local missing = {}
-	for _, p in ipairs(DEFAULT_PRESETS) do
+	for _, p in ipairs(active_presets) do
 		if not existing_ids[p.id] and not existing_remarks[p.remarks] then
 			missing[#missing + 1] = p
 		end
@@ -340,58 +449,23 @@ function get_first_proxy_node_id(prefer_node_id)
 
 	local first_socks = nil
 	api.uci_foreach_c("socks", function(s)
-		if not first_socks and s.enabled == "1" and s.node and s.node ~= "" then
+		if not first_socks and s.enabled == "1" and s.node and s.node ~= "" and s.node ~= "default" then
 			first_socks = s[".name"]
 		end
 	end)
 	return first_socks
 end
 
-function rewrite_direct_ruleset_url(url, gh_proxy)
+function rewrite_direct_ruleset_url(url)
 	local u = api.trim(url or "")
 	if u == "" then return u end
 
-	local proxy_prefix = api.trim(gh_proxy or "")
-	if proxy_prefix ~= "" then
-		if proxy_prefix:sub(-1) ~= "/" then
-			proxy_prefix = proxy_prefix .. "/"
-		end
-		if u:sub(1, #proxy_prefix) == proxy_prefix then
-			return u
-		end
+	if api.rewrite_github_raw_jsdelivr then
+		local jsd = api.rewrite_github_raw_jsdelivr(u, "cdn.jsdelivr.net")
+		if jsd then return jsd end
 	end
 
-	if u:find("^https://raw%.githubusercontent%.com/") then
-		if proxy_prefix ~= "" then
-			return proxy_prefix .. u
-		end
-		local owner, repo, ref, path = u:match("^https://raw%.githubusercontent%.com/([^/]+)/([^/]+)/refs/heads/([^/]+)/(.+)$")
-		if not owner then
-			owner, repo, ref, path = u:match("^https://raw%.githubusercontent%.com/([^/]+)/([^/]+)/refs/tags/([^/]+)/(.+)$")
-		end
-		if not owner then
-			owner, repo, ref, path = u:match("^https://raw%.githubusercontent%.com/([^/]+)/([^/]+)/([^/]+)/(.+)$")
-		end
-		if owner and repo and ref and path then
-			return string.format("https://cdn.jsdelivr.net/gh/%s/%s@%s/%s", owner, repo, ref, path)
-		end
-		return DEFAULT_FALLBACK_GH_PROXY .. u
-	end
-
-	if u:find("^https://github%.com/") then
-		if proxy_prefix ~= "" then
-			return proxy_prefix .. u
-		end
-		local owner, repo, ref, path = u:match("^https://github%.com/([^/]+)/([^/]+)/raw/refs/heads/([^/]+)/(.+)$")
-		if not owner then
-			owner, repo, ref, path = u:match("^https://github%.com/([^/]+)/([^/]+)/raw/refs/tags/([^/]+)/(.+)$")
-		end
-		if not owner then
-			owner, repo, ref, path = u:match("^https://github%.com/([^/]+)/([^/]+)/raw/([^/]+)/(.+)$")
-		end
-		if owner and repo and ref and path then
-			return string.format("https://cdn.jsdelivr.net/gh/%s/%s@%s/%s", owner, repo, ref, path)
-		end
+	if u:find("^https://raw%.githubusercontent%.com/") or u:find("^https://github%.com/") then
 		return DEFAULT_FALLBACK_GH_PROXY .. u
 	end
 
@@ -607,7 +681,7 @@ function parse_ruleset_spec(base, raw_val, gh_proxy, use_direct_dl)
 	name = api.trim(name):lower()
 	if name == "" then return nil end
 
-	local clean_base = (base and base ~= "" and base ~= "local" and base or DEFAULT_RULESET_BASE):gsub("/+$", "")
+	local clean_base = ((base and base ~= "" and base ~= "local" and base ~= "auto") and base or OFFICIAL_RULESET_BASE):gsub("/+$", "")
 	local encoded_name = name:gsub("@", "%%40")
 	local url = clean_base .. "/" .. cat .. "/" .. encoded_name .. ".srs"
 	if use_direct_dl then
@@ -998,16 +1072,16 @@ function build_singbox_simple(ctx)
 
 	local inner_fakedns = node.fakedns == "1"
 	local base = api.trim(node.ruleset_url_base or DEFAULT_RULESET_BASE)
-	if base == "" or base == "local" then base = DEFAULT_RULESET_BASE end
+	if base == "" or base == "local" or base == "auto" then base = OFFICIAL_RULESET_BASE end
 	local update_interval = api.trim(node.ruleset_update_interval or DEFAULT_UPDATE_INTERVAL)
 	if not update_interval:match("^%d+[smhd]$") then
 		update_interval = DEFAULT_UPDATE_INTERVAL
 	end
-	local gh_proxy = api.uci_get_c("@global_rules[0]", "gh_proxy_url") or ""
+	local gh_proxy = ""
 	local use_direct_dl = false
 
-	local health_url = api.trim(node.health_check_url or DEFAULT_HEALTH_URL)
-	if health_url == "" then health_url = DEFAULT_HEALTH_URL end
+	local is_returnhome = api.is_returnhome_mode()
+	local health_url = api.get_probe_url()
 	local interval_sec = parse_DurationSeconds(node.health_check_interval, 180)
 	if interval_sec < 10 then interval_sec = 10 end
 	local health_interval = api.format_go_time(tostring(interval_sec) .. "s", DEFAULT_HEALTH_INTERVAL)
@@ -1454,7 +1528,7 @@ function build_singbox_simple(ctx)
 		local is_invert = (r.invert == "1")
 		local has_dom = (#dom_rs_tags > 0) or (#doms.exact > 0) or (#doms.suffix > 0) or (#doms.keyword > 0) or (#doms.regex > 0)
 		local primary_conds = {}
-		if ip_is_private then
+		if ip_is_private and not (has_dom and not is_invert) then
 			primary_conds[#primary_conds + 1] = { ip_is_private = true }
 		end
 		if #ips.cidrs > 0 then
@@ -1478,6 +1552,9 @@ function build_singbox_simple(ctx)
 
 		-- Keep inverted rules in a single combined condition (De Morgan's Law); defer coarse GeoIP only on non-inverted mixed rules!
 		local deferred_conds = {}
+		if ip_is_private and has_dom and not is_invert then
+			deferred_conds[#deferred_conds + 1] = { ip_is_private = true }
+		end
 		if #geoip_rs_tags > 0 then
 			if has_dom and not is_invert then
 				deferred_conds[#deferred_conds + 1] = { rule_set = geoip_rs_tags }
@@ -1591,7 +1668,33 @@ function build_singbox_simple(ctx)
 	for _, dr in ipairs(deferred_geoip_rules) do
 		table.insert(rules, dr)
 	end
-	if default_outbound_tag ~= "direct" and default_outbound_tag ~= "block" then
+
+	-- Reject QUIC or UDP/443 traffic when sniffing did not resolve a domain.
+	-- Placed after user domain/IP/GeoIP shunt rules and before final fallback so un-sniffed QUIC falls back to TCP/TLS.
+	table.insert(rules, {
+		type = "logical",
+		mode = "and",
+		rules = {
+			{
+				type = "logical",
+				mode = "or",
+				rules = {
+					{ network = { "udp" }, port = { 443 } },
+					{ protocol = { "quic" } }
+				}
+			},
+			{
+				domain_regex = { ".+" },
+				invert = true
+			}
+		},
+		action = "reject"
+	})
+
+	local final_outbound_tag = is_returnhome and "direct" or default_outbound_tag
+	local final_fakedns = (not is_returnhome) and default_fakedns or false
+
+	if final_outbound_tag ~= "direct" and final_outbound_tag ~= "block" then
 		local final_drop = build_sb_drop_cond(nil, nil)
 		if final_drop then
 			final_drop.action = "reject"
@@ -1599,9 +1702,8 @@ function build_singbox_simple(ctx)
 		end
 	end
 
-	-- Domestic DNS fallback: keep local CDN resolution for unmatched Chinese domains when default outbound is a proxy
-	-- Skip GeoSite CN tags that were already unconditionally matched in dns_domain_rules above (e.g. spl_direct)
-	if (node.simple_china_dns or "1") == "1" and default_outbound_tag ~= "direct" and default_outbound_tag ~= "block" then
+	-- Domestic DNS fallback (Outbound mode only): keep local CDN resolution for unmatched Chinese domains when default outbound is a proxy
+	if not is_returnhome and (node.simple_china_dns or "1") == "1" and final_outbound_tag ~= "direct" and final_outbound_tag ~= "block" then
 		local cn_rs = {}
 		if not covered_dns_geosite["geolocation-cn"] then
 			local t1 = register_ruleset("geosite/geolocation-cn")
@@ -1620,17 +1722,19 @@ function build_singbox_simple(ctx)
 		end
 	end
 
-	-- Automatically route remote rule sets via active proxy outbound, or rewrite to mirror/reverse-proxy when direct
+	-- Automatically route remote rule sets via overseas proxy in Outbound mode, or fetch directly in Return-to-China mode
 	local download_detour_tag = nil
 	if has_remote_rs then
-		if default_outbound_tag and default_outbound_tag ~= "direct" and default_outbound_tag ~= "block" then
+		if is_returnhome then
+			download_detour_tag = "direct"
+		elseif default_outbound_tag and default_outbound_tag ~= "direct" and default_outbound_tag ~= "block" then
 			download_detour_tag = default_outbound_tag
 		elseif #route_proxy_tags > 0 then
 			download_detour_tag = route_proxy_tags[1]
 		end
 		local is_direct_dl = (not download_detour_tag or download_detour_tag == "direct")
 		for _, rs_entry in ipairs(remote_rs_list) do
-			if is_direct_dl and rs_entry.url then
+			if is_direct_dl and not is_returnhome and rs_entry.url then
 				rs_entry.url = rewrite_direct_ruleset_url(rs_entry.url, gh_proxy)
 			end
 			if version_ge_1_14_0 then
@@ -1642,9 +1746,9 @@ function build_singbox_simple(ctx)
 	end
 
 	return {
-		default_outbound_tag = default_outbound_tag,
-		default_fakedns = default_fakedns,
-		download_detour_tag = (download_detour_tag ~= "direct") and download_detour_tag or nil,
+		default_outbound_tag = final_outbound_tag,
+		default_fakedns = final_fakedns,
+		download_detour_tag = is_returnhome and "direct" or ((download_detour_tag ~= "direct") and download_detour_tag or nil),
 		has_remote_rs = has_remote_rs,
 	}
 end
@@ -1663,8 +1767,8 @@ function build_xray_simple(ctx)
 	local xray_settings = ctx.xray_settings or {}
 
 	local inner_fakedns = node.fakedns == "1"
-	local health_url = api.trim(node.health_check_url or DEFAULT_HEALTH_URL)
-	if health_url == "" then health_url = DEFAULT_HEALTH_URL end
+	local is_returnhome = api.is_returnhome_mode()
+	local health_url = api.get_probe_url()
 	local interval_sec = parse_DurationSeconds(node.health_check_interval, 180)
 	if interval_sec < 10 then interval_sec = 10 end
 	local health_interval = api.format_go_time(tostring(interval_sec) .. "s", DEFAULT_HEALTH_INTERVAL)
@@ -1951,7 +2055,7 @@ function build_xray_simple(ctx)
 
 		local inline_ips, deferred_geoips = {}, {}
 		for _, ip_entry in ipairs(ips) do
-			if #domains > 0 and ip_entry:find("^geoip:") and ip_entry ~= "geoip:private" then
+			if #domains > 0 and ip_entry:find("^geoip:") then
 				deferred_geoips[#deferred_geoips + 1] = ip_entry
 			else
 				inline_ips[#inline_ips + 1] = ip_entry
@@ -2007,7 +2111,10 @@ function build_xray_simple(ctx)
 	for _, gr in ipairs(xray_deferred_geoip_rules) do
 		table.insert(rules, gr)
 	end
-	if ctx.redir_port and default_outbound_tag ~= "direct" and default_outbound_tag ~= "blackhole" then
+	local final_outbound_tag = is_returnhome and "direct" or default_outbound_tag
+	local final_fakedns = (not is_returnhome) and default_fakedns or false
+
+	if ctx.redir_port and final_outbound_tag ~= "direct" and final_outbound_tag ~= "blackhole" then
 		local xr_tcp_final = intervals_to_xray(parse_port_intervals(ctx.tcp_proxy_drop_ports))
 		local xr_udp_final = intervals_to_xray(parse_port_intervals(ctx.udp_proxy_drop_ports))
 		if xr_tcp_final then
@@ -2030,7 +2137,7 @@ function build_xray_simple(ctx)
 		end
 	end
 
-	if (node.simple_china_dns or "1") == "1" and default_outbound_tag ~= "direct" and default_outbound_tag ~= "blackhole" then
+	if not is_returnhome and (node.simple_china_dns or "1") == "1" and final_outbound_tag ~= "direct" and final_outbound_tag ~= "blackhole" then
 		local cn_doms = {}
 		if not covered_dns_geosite["geolocation-cn"] then
 			cn_doms[#cn_doms + 1] = "geosite:geolocation-cn"
@@ -2048,8 +2155,8 @@ function build_xray_simple(ctx)
 	end
 
 	return {
-		default_outbound_tag = default_outbound_tag,
-		default_fakedns = default_fakedns,
+		default_outbound_tag = final_outbound_tag,
+		default_fakedns = final_fakedns,
 		need_observatory = need_observatory,
 		obs_selectors = obs_selectors,
 		health_url = health_url,
@@ -2208,7 +2315,6 @@ function ensure_singleton_shunt()
 		uci:set(cfg, SINGLETON_ID, "shunt_mode", "simple")
 		uci:set(cfg, SINGLETON_ID, "simple_takeover", "1")
 		uci:set(cfg, SINGLETON_ID, "simple_china_dns", "1")
-		uci:set(cfg, SINGLETON_ID, "health_check_url", DEFAULT_HEALTH_URL)
 		uci:set(cfg, SINGLETON_ID, "health_check_interval", DEFAULT_HEALTH_INTERVAL)
 		uci:set(cfg, SINGLETON_ID, "failback_tolerance", tostring(DEFAULT_FAILBACK_TOLERANCE))
 		uci:set(cfg, SINGLETON_ID, "ruleset_url_base", DEFAULT_RULESET_BASE)
@@ -2324,19 +2430,20 @@ function ensure_singleton_shunt()
 	end
 
 	-- Step 3: Seed built-in presets ONLY when 'simpleshunt' was freshly created and zero rules exist
+	if uci:get(cfg, SINGLETON_ID, "health_check_url") ~= nil then
+		uci:delete(cfg, SINGLETON_ID, "health_check_url")
+		changed = true
+	end
+
 	if created_fresh then
 		local rule_cnt = 0
 		uci:foreach(cfg, "simple_shunt_rule", function()
 			rule_cnt = rule_cnt + 1
 		end)
 		if rule_cnt == 0 then
-			for _, p in ipairs(DEFAULT_PRESETS) do
+			for _, p in ipairs(get_active_scenario_presets()) do
 				local uid = alloc_rule_uid(p.id)
-				uci:section(cfg, "simple_shunt_rule", uid)
-				uci:set(cfg, uid, "enabled", p.enabled or "1")
-				uci:set(cfg, uid, "remarks", p.remarks)
-				uci:set_list(cfg, uid, "rule_sets", p.rule_sets)
-				uci:set(cfg, uid, "node", p.node or "_default")
+				write_preset_rule(uci, cfg, uid, p)
 			end
 			changed = true
 		end

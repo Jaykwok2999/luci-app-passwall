@@ -57,8 +57,12 @@ if is_this_active_shunt and fo_enabled then
 		util.pcdata(translate("Open Smart Optimal")))
 end
 
+local is_returnhome = api.is_returnhome_mode()
+local def_base_desc = is_returnhome
+	and translate("Primary return-to-China outbound used by rules set to 'Use default outbound node' (unmatched local overseas traffic automatically goes direct).")
+	or translate("Outbound for traffic not matched by any rule below, and target of 'Use default outbound node'.")
 local def_node = add_option(ListValue, "default_node", translate("Default Outbound"),
-	translate("Outbound for traffic not matched by any rule below, and target of 'Use default outbound node'.") .. def_extra_hint)
+	def_base_desc .. def_extra_hint)
 def_node.template = m:template_path("/cbi/nodes_listvalue")
 def_node.group = { "", "" }
 def_node:value("_direct", translate("Direct Connection"))
@@ -158,50 +162,69 @@ if data.show_core_type then
 end
 
 o = add_option(Flag, "simple_takeover", translate("Take over all traffic & DNS"),
-	translate("Recommended. Bypass external China/GFW firewall pre-filtering and let the core handle all traffic and DNS strictly according to the Simple Shunt table below."))
+	translate("Recommended. Let Sing-Box/Xray handle all traffic and DNS centrally via the Simple Shunt table. Uncheck for Hybrid Mode (fronting Simple Shunt with Basic Settings routing preset and Rule Manage custom Direct/Proxy/Block lists)."))
 o.default = "1"
 o.rmempty = false
 
-o = add_option(Flag, "simple_china_dns", translate("Direct DNS for domestic domains"),
-	translate("Resolve unmatched mainland China domains (geosite:geolocation-cn / cn) via Direct DNS to preserve local CDN addresses. Explicit shunt rules below take precedence."))
-o.default = "1"
-o.rmempty = false
-
-if has_xray then
-	o = add_option(ListValue, "domainStrategy", translate("Domain Strategy"))
-	o:value("AsIs")
-	o:value("IPIfNonMatch")
-	o:value("IPOnDemand")
-	o.default = "IPIfNonMatch"
-	o.description = "<br /><ul><li>" .. translate("'AsIs': Only use domain for routing. Default value.")
-		.. "</li><li>" .. translate("'IPIfNonMatch': When no rule matches current domain, resolves it into IP addresses (A or AAAA records) and try all rules again.")
-		.. "</li><li>" .. translate("'IPOnDemand': As long as there is a IP-based rule, resolves the domain into IP immediately.")
-		.. "</li></ul>"
-
-	o = add_option(ListValue, "domainMatcher", translate("Domain matcher"))
-	o:value("hybrid")
-	o:value("linear")
+if not is_returnhome then
+	o = add_option(Flag, "simple_china_dns", translate("Direct DNS for domestic domains"),
+		translate("Resolve unmatched mainland China domains (geosite:geolocation-cn / cn) via Direct DNS to preserve local CDN addresses. Explicit shunt rules below take precedence."))
+	o.default = "1"
+	o.rmempty = false
 end
 
-add_params_divider("_div_spl_probe", translate("FakeDNS & Health Check"), translate("Virtual IP acceleration and ordered backup node probe parameters"), false)
+add_params_divider("_div_spl_probe", translate("FakeDNS & Engine Tuning"), translate("Virtual IP acceleration and collapsible core probe / rule-set parameters"), false)
 
 o = add_option(Flag, "fakedns", '<a style="color:#FF8C00">FakeDNS</a>' .. " " .. translate("Main switch"),
 	translate("Use FakeDNS work in the domain that proxy.") .. "<br>" ..
 	translate("Suitable scenarios for let the node servers get the target domain names."))
 
-o = add_option(Flag, "default_fakedns", translate("Default Outbound FakeDNS"),
-	translate("Enable FakeDNS for unmatched traffic routed through a proxy default outbound."))
+if not is_returnhome then
+	o = add_option(Flag, "default_fakedns", translate("Default Outbound FakeDNS"),
+		translate("Enable FakeDNS for unmatched traffic routed through a proxy default outbound."))
+end
 
-o = add_option(Value, "health_check_url", translate("Probe URL"),
-	translate("Used to check node availability for ordered failover."))
-o:value("https://www.gstatic.com/generate_204", "Gstatic")
-o:value("https://cp.cloudflare.com/", "Cloudflare")
-o:value("https://www.google.com/generate_204", "Google")
-o:value("https://www.youtube.com/generate_204", "YouTube")
-o:value("https://connect.rom.miui.com/generate_204", "MIUI (CN)")
-o:value("https://connectivitycheck.platform.hicloud.com/generate_204", "HiCloud (CN)")
-o.default = simple_util.DEFAULT_HEALTH_URL
-o.placeholder = simple_util.DEFAULT_HEALTH_URL
+local spl_adv_fields = {
+	"health_check_interval", "failback_tolerance",
+	"_div_spl_rs", "ruleset_url_base", "ruleset_update_interval",
+	"domainStrategy", "domainMatcher"
+}
+local spl_adv_js = '["' .. table.concat(spl_adv_fields, '","') .. '"]'
+
+o = add_option(DummyValue, "_spl_engine_adv_collapse", translate("Advanced Engine Parameters"))
+o.rawhtml = true
+o.cfgvalue = function(self, section)
+	local cur_hc = api.trim(tostring(m:get(section, "health_check_interval") or ""))
+	local cur_ft = api.trim(tostring(m:get(section, "failback_tolerance") or ""))
+	local cur_rb = api.trim(tostring(m:get(section, "ruleset_url_base") or ""))
+	local cur_ri = api.trim(tostring(m:get(section, "ruleset_update_interval") or ""))
+	local cur_ds = api.trim(tostring(m:get(section, "domainStrategy") or ""))
+	local has_custom = (cur_hc ~= "" and cur_hc ~= simple_util.DEFAULT_HEALTH_INTERVAL)
+		or (cur_ft ~= "" and cur_ft ~= tostring(simple_util.DEFAULT_FAILBACK_TOLERANCE))
+		or (cur_rb ~= "" and cur_rb ~= simple_util.DEFAULT_RULESET_BASE)
+		or (cur_ri ~= "" and cur_ri ~= simple_util.DEFAULT_UPDATE_INTERVAL)
+		or (cur_ds ~= "" and cur_ds ~= "IPIfNonMatch")
+	return string.format([[
+		<button type="button" class="pw-collapse-btn" id="pw_btn_spl_engine_adv"
+			onclick='window.pwToggleCollapsible("pw_btn_spl_engine_adv", %s)'
+			data-show-text="%s" data-hide-text="%s">%s ▾</button>
+		<div class="cbi-value-description">%s</div>
+		<script type="text/javascript">
+			document.addEventListener("DOMContentLoaded", function() {
+				if (window.pwInitCollapsibleGroup) {
+					window.pwInitCollapsibleGroup("pw_btn_spl_engine_adv", %s, %s);
+				}
+			});
+		</script>
+	]],
+	spl_adv_js,
+	translate("Show Probe, Rule-Set & Core Strategy Options"),
+	translate("Hide Probe, Rule-Set & Core Strategy Options"),
+	translate("Show Probe, Rule-Set & Core Strategy Options"),
+	translate("Automatically filters options for the selected core (Sing-Box .srs rule-set & failback tolerance, or Xray domain strategy)."),
+	spl_adv_js,
+	has_custom and "false" or "true")
+end
 
 o = add_option(Value, "health_check_interval", translate("Probe Interval"),
 	translate("Interval between health checks, e.g. 3m or 180s (minimum 10s)."))
@@ -229,6 +252,25 @@ if has_singbox then
 		translate("Refresh interval for remote rule sets, e.g. 1d or 12h."))
 	o.default = simple_util.DEFAULT_UPDATE_INTERVAL
 	o.placeholder = simple_util.DEFAULT_UPDATE_INTERVAL
+end
+
+if has_xray then
+	o = add_option(ListValue, "domainStrategy", translate("Domain Strategy"))
+	o:value("AsIs")
+	o:value("IPIfNonMatch")
+	o:value("IPOnDemand")
+	o.default = "IPIfNonMatch"
+	o.description = "<br /><ul><li>" .. translate("'AsIs': Only use domain for routing. Default value.")
+		.. "</li><li>" .. translate("'IPIfNonMatch': When no rule matches current domain, resolves it into IP addresses (A or AAAA records) and try all rules again.")
+		.. "</li><li>" .. translate("'IPOnDemand': As long as there is a IP-based rule, resolves the domain into IP immediately.")
+		.. "</li></ul>"
+
+	o = add_option(ListValue, "domainMatcher", translate("Domain matcher"))
+	o:value("hybrid", "Hybrid (MPH)")
+	if current_node.domainMatcher == "linear" then
+		o:value("linear", "Linear")
+	end
+	o.default = "hybrid"
 end
 
 for _, k1 in ipairs({ "normal_list", "urltest_list", "balancing_list", "socks_list", "iface_list" }) do
@@ -273,9 +315,10 @@ s2.extedit = api.url("simple_shunt_rules", "%s") .. "?" .. from_query
 local desc_html = translate("Rules are matched from top to bottom (drag ⠿ to reorder). Click a rule name or Edit to configure built-in rule sets, custom URLs, domains, IPs, and preproxy.")
 if rule_count == 0 then
 	local preset_url = string.format("%s?%s", api.url("init_simple_shunt_presets"), from_query)
+	local load_lbl = is_returnhome and translate("Load Return-to-China Presets") or translate("Load Common Rule Presets")
 	desc_html = desc_html .. string.format(
 		[[&nbsp;&nbsp;<input class="btn cbi-button cbi-button-apply" type="button" value="%s" onclick="location.href='%s'" />]],
-		util.pcdata(translate("Load Common Rule Presets")),
+		util.pcdata(load_lbl),
 		preset_url
 	)
 elseif #missing_presets > 0 then
@@ -286,6 +329,15 @@ elseif #missing_presets > 0 then
 		util.pcdata(translate("Complete Default Presets")),
 		confirm_js,
 		preset_url
+	)
+	local replace_url = string.format("%s?mode=replace_scenario&%s", api.url("init_simple_shunt_presets"), from_query)
+	local replace_lbl = is_returnhome and translate("Reset to Return-to-China Presets") or translate("Reset to Outbound Presets")
+	local replace_confirm_js = api.jsonc.stringify(translate("Replace the entire rule list with the built-in presets for the current scenario? Existing custom rules will be removed.")) or '""'
+	desc_html = desc_html .. string.format(
+		[[&nbsp;<input class="btn cbi-button cbi-button-reset" type="button" value="%s" onclick='if(window.confirm(%s))location.href=%q;' />]],
+		util.pcdata(replace_lbl),
+		replace_confirm_js,
+		replace_url
 	)
 end
 s2.description = desc_html

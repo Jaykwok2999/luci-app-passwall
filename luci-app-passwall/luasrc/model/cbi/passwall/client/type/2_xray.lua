@@ -191,21 +191,6 @@ if load_balancing_options then -- [[ Load balancing Start ]]
 		end
 	end
 
-	-- 探测地址
-	o = s:option(Flag, "useCustomProbeUrl", translate("Use Custom Probe URL"), translate("By default the built-in probe URL will be used, enable this option to use a custom probe URL."))
-	o:depends({ protocol = "_balancing" })
-
-	o = s:option(Value, "probeUrl", translate("Probe URL"))
-	o:depends({ useCustomProbeUrl = true })
-	o:value("https://cp.cloudflare.com/", "Cloudflare")
-	o:value("https://www.gstatic.com/generate_204", "Gstatic")
-	o:value("https://www.google.com/generate_204", "Google")
-	o:value("https://www.youtube.com/generate_204", "YouTube")
-	o:value("https://connect.rom.miui.com/generate_204", "MIUI (CN)")
-	o:value("https://connectivitycheck.platform.hicloud.com/generate_204", "HiCloud (CN)")
-	o:value("https://wifi.vivo.com.cn/generate_204", "VIVO (CN)")
-	o.default = "https://www.gstatic.com/generate_204"
-	o.description = translate("The URL used to detect the connection status.")
 
 	-- 探测间隔
 	o = s:option(Value, "probeInterval", translate("Probe Interval"))
@@ -749,10 +734,10 @@ end
 o = s:option(Value, "user_agent", translate("User-Agent"))
 o.default = ""
 o:value("", translate("default"))
-o:value("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/92.0.4515.131 Safari/537.36", "chrome")
-o:value("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:90.0) Gecko/20100101 Firefox/90.0", "firefox")
-o:value("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/14.1.1 Safari/605.1.15", "safari")
-o:value("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36 Edg/91.0.864.70", "edge")
+o:value("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", "Chrome")
+o:value("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0", "Firefox")
+o:value("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15", "Safari")
+o:value("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0", "Edge")
 o:value("Go-http-client/1.1", "golang")
 o:value("curl/7.68.0", "curl")
 o:depends({ tcp_guise = "http" })
@@ -764,8 +749,20 @@ o:depends({ protocol = "masque" })
 
 -- [[ Mux ]]--
 o = s:option(Flag, "mux", translate("Multiplex") .. " (Mux)")
-o:depends({ protocol = "vmess" })
-o:depends({ protocol = "vless" })
+if api.compare_versions(xray_version, ">", "26.11.9") then
+	o:depends({ protocol = "vmess" })
+	o:depends({ protocol = "vless" })
+else
+	o:depends({ protocol = "vmess" })
+	o:depends({ protocol = "vless", transport = "raw" })
+	o:depends({ protocol = "vless", transport = "ws" })
+	o:depends({ protocol = "vless", transport = "grpc" })
+	o:depends({ protocol = "vless", transport = "httpupgrade" })
+	o:depends({ protocol = "http" })
+	o:depends({ protocol = "socks" })
+	o:depends({ protocol = "shadowsocks" })
+	o:depends({ protocol = "trojan" })
+end
 
 o = s:option(Value, "mux_concurrency", translate("Mux concurrency"))
 o.default = api.compare_versions(xray_version, ">", "26.11.9") and 0 or -1

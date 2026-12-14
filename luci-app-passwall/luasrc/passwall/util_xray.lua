@@ -38,13 +38,22 @@ local KNOWN_DOH_IPS = {
 	["dns.google"] = "8.8.8.8",
 	["dns64.dns.google"] = "8.8.8.8",
 	["dns.quad9.net"] = "9.9.9.9",
-	["doh.opendns.com"] = "208.67.222.222",
+	["doh.opendns.com"] = "146.112.41.2",
+	["dns.opendns.com"] = "208.67.222.222",
 	["dns.adguard-dns.com"] = "94.140.14.14",
 	["dns.adguard.com"] = "94.140.14.14",
+	["unfiltered.adguard-dns.com"] = "94.140.14.140",
+	["freedns.controld.com"] = "76.76.2.11",
+	["p0.freedns.controld.com"] = "76.76.2.11",
+	["p1.freedns.controld.com"] = "76.76.2.11",
+	["p2.freedns.controld.com"] = "76.76.2.11",
+	["p3.freedns.controld.com"] = "76.76.2.11",
+	["dns.mullvad.net"] = "194.242.2.2",
 	["dns.alidns.com"] = "223.5.5.5",
 	["doh.pub"] = "1.12.12.12",
 	["dot.pub"] = "1.12.12.12",
 	["doh.360.cn"] = "101.226.4.6",
+	["dot.360.cn"] = "101.226.4.6",
 }
 
 local xray_version = api.get_app_version("xray")
@@ -677,12 +686,12 @@ function gen_config_server(node)
 		settings = {
 			udp = ("1" == node.udp_forward) and true or false,
 			auth = users and "password" or "noauth",
-			users = users
+			accounts = users
 		}
 	elseif node.protocol == "http" then
 		settings = {
 			allowTransparent = false,
-			users = users
+			accounts = users
 		}
 		node.transport = "raw"
 		node.tcp_guise = "none"
@@ -1143,7 +1152,7 @@ function gen_config(var)
 			end
 			if local_socks_username and local_socks_password and local_socks_username ~= "" and local_socks_password ~= "" then
 				inbound.settings.auth = "password"
-				inbound.settings.users = {
+				inbound.settings.accounts = {
 					{
 						user = local_socks_username,
 						pass = local_socks_password
@@ -1160,7 +1169,7 @@ function gen_config(var)
 				settings = {allowTransparent = false}
 			}
 			if local_http_username and local_http_password and local_http_username ~= "" and local_http_password ~= "" then
-				inbound.settings.users = {
+				inbound.settings.accounts = {
 					{
 						user = local_http_username,
 						pass = local_http_password
@@ -1182,6 +1191,7 @@ function gen_config(var)
 				return nil
 			end
 			if section[".type"] == "socks" then
+				local use_auth = (section.enable_auth == "1" and section.username and section.username ~= "" and section.password and section.password ~= "")
 				return {
 					[".name"] = section[".name"],
 					remarks = "socks[%s]" % section.port,
@@ -1189,6 +1199,8 @@ function gen_config(var)
 					protocol = "socks",
 					address = "127.0.0.1",
 					port = section.port,
+					username = use_auth and section.username or nil,
+					password = use_auth and section.password or nil,
 					transport = "raw",
 					stream_security = "none"
 				}
@@ -1328,11 +1340,12 @@ function gen_config(var)
 				elseif not t:find("[hm]") and tonumber(t:match("%d+")) < 10 then
 					t = "10s"
 				end
+				local auto_probe_url = api.get_probe_url()
 				if _node.balancingStrategy == "leastLoad" then
 					burstObservatory = burstObservatory or {
 						subjectSelector = { "blc-" },
 						pingConfig = {
-							destination = _node.useCustomProbeUrl and _node.probeUrl or nil,
+							destination = auto_probe_url,
 							interval = t,
 							sampling = 3,
 							timeout = math.max(5, max_rtt_sec + 2) .. "s"
@@ -1341,7 +1354,7 @@ function gen_config(var)
 				else
 					observatory = observatory or {
 						subjectSelector = { "blc-" },
-						probeUrl = _node.useCustomProbeUrl and _node.probeUrl or nil,
+						probeUrl = auto_probe_url,
 						probeInterval = t,
 						enableConcurrency = true
 					}
@@ -1691,10 +1704,11 @@ function gen_config(var)
 						boot_doms[#boot_doms + 1] = "full:" .. nd
 					end
 					if #boot_doms > 0 then
-						local boot_raw = (bootstrap_dns_server and bootstrap_dns_server ~= "") and bootstrap_dns_server or "223.5.5.5"
+						local def_boot = api.is_returnhome_mode() and "1.1.1.1" or "223.5.5.5"
+						local boot_raw = (bootstrap_dns_server and bootstrap_dns_server ~= "") and bootstrap_dns_server or def_boot
 						local boot_addr, boot_port = boot_raw:match("^([^#]+)#(%d+)$")
 						if not boot_addr then boot_addr, boot_port = boot_raw, "53" end
-						if boot_addr:find("^127%.") or boot_addr == "::1" or boot_addr == "0.0.0.0" then boot_addr, boot_port = "223.5.5.5", "53" end
+						if boot_addr:find("^127%.") or boot_addr == "::1" or boot_addr == "0.0.0.0" then boot_addr, boot_port = def_boot, "53" end
 						table.insert(dns.servers, 1, {
 							tag = "dns-direct-bootstrap",
 							address = boot_addr,
@@ -1775,7 +1789,9 @@ function gen_config(var)
 		if next(_remote_dns) then
 			-- _remote_dns.tag = "dns-global-remote"
 			_remote_dns.queryStrategy = (remote_dns_query_strategy and remote_dns_query_strategy ~= "") and remote_dns_query_strategy or "UseIPv4"
-			table.insert(dns.servers, _remote_dns)
+			if not ((COMMON.default_outbound_tag == "direct" or (direct_dns_listen_port and not dns_listen_port)) and next(_direct_dns)) then
+				table.insert(dns.servers, _remote_dns)
+			end
 		end
 
 		local _remote_fakedns = {
@@ -1846,7 +1862,14 @@ function gen_config(var)
 
 			-- remote/direct dns outbound
 			local chn_list = api.uci_get_c("@global[0]", "chn_list") or "direct"
+			local is_rh = api.is_returnhome_mode()
 			local dialer_tag = (not dns_listen_port) and "direct" or ((dns_outbound_tag ~= "blackhole") and dns_outbound_tag or "direct")
+			local rw_addr
+			if is_rh then
+				rw_addr = (dialer_tag == "direct") and "1.1.1.1" or "223.5.5.5"
+			else
+				rw_addr = (not dns_listen_port or dialer_tag == "direct" or chn_list == "proxy") and "223.5.5.5" or "8.8.8.8"
+			end
 			remote_dns_outbound = {
 				tag = "dns-out",
 				protocol = "dns",
@@ -1854,7 +1877,7 @@ function gen_config(var)
 					sockopt = { dialerProxy = dialer_tag }
 				} or nil,
 				settings = {
-					rewriteAddress = (not dns_listen_port or dialer_tag == "direct" or chn_list == "proxy") and "223.5.5.5" or "8.8.8.8",
+					rewriteAddress = rw_addr,
 					rewritePort = 53,
 					rewriteNetwork = "tcp",
 					rules = {}
@@ -1885,7 +1908,7 @@ function gen_config(var)
 			if boot_out_tag and boot_out_tag ~= "direct" and boot_out_tag ~= "blackhole" then
 				table.insert(dns.servers, 1, {
 					tag = "dns-remote-bootstrap",
-					address = "tcp://1.1.1.1:53",
+					address = api.is_returnhome_mode() and "tcp://223.5.5.5:53" or "tcp://1.1.1.1:53",
 					port = 53,
 					domains = { "full:" .. has_remote_bootstrap_host },
 					finalQuery = true,
@@ -2220,7 +2243,7 @@ function gen_proto_config(var)
 		}
 		if local_socks_username and local_socks_password and local_socks_username ~= "" and local_socks_password ~= "" then
 			inbound.settings.auth = "password"
-			inbound.settings.users = {
+			inbound.settings.accounts = {
 				{
 					user = local_socks_username,
 					pass = local_socks_password
@@ -2240,7 +2263,7 @@ function gen_proto_config(var)
 			}
 		}
 		if local_http_username and local_http_password and local_http_username ~= "" and local_http_password ~= "" then
-			inbound.settings.users = {
+			inbound.settings.accounts = {
 				{
 					user = local_http_username,
 					pass = local_http_password
