@@ -3657,3 +3657,220 @@ msgstr "实验性功能。请确保代理节点具备原生 IPv6 出口，否则
 
 msgid "Filter..."
 msgstr "过滤日志..."
+
+msgid "Dual-Stack Overseas IPv6 Leak Guard"
+msgstr "双栈防海外 IPv6 泄露"
+
+msgid "When IPv6 TProxy is off, keep domestic IPv6 direct at full speed while rejecting unproxied overseas IPv6 so clients fall back to proxied IPv4 in <1ms without leaking your real ISP location."
+msgstr "未开启 IPv6 TProxy 时，完整保留国内 IPv6 满速直连，同时快速拒绝未受代理的海外公网 IPv6 连接，让终端在 1ms 内无感回落至代理 IPv4，防止真实宽带位置泄露与双栈网页卡顿。"
+
+msgid "WebRTC Real-IP Leak Protection"
+msgstr "WebRTC 防真实 IP 泄露"
+
+msgid "Prevent overseas web pages from discovering your real domestic WAN IP via public STUN servers, without interrupting voice or video calls."
+msgstr "防止海外网页通过国内或公共 STUN 服务探测真实宽带公网 IP，不影响国内外正常语音与视频通话。"
+
+msgid "Mainland IP Acceleration"
+msgstr "大陆网段加速"
+
+msgid "Bypass the proxy core in firewall for mainland China IPs so domestic traffic forwards directly in kernel (and hits Flowtable / HWNAT / NSS acceleration when available) with near-zero CPU overhead."
+msgstr "在防火墙层让中国大陆网段直接走内核原路转发（同时兼容软路由内核直通与 Flowtable / HWNAT / NSS 卸载加速），跑满千兆/2.5G 宽带并大幅降低核心 CPU 占用。"
+
+msgid "Smart Enable (Recommended — Auto-detect L7 rule conflicts)"
+msgstr "智能开启（推荐 · 自动规避深度检测冲突）"
+
+msgid "Force Enable"
+msgstr "强制开启"
+
+msgid "Disable (Route all via core)"
+msgstr "关闭（全量经核心转发）"
+
+msgid "AI Clean Sticky (Auto Non-HK / Anti-Ban)"
+msgstr "AI 纯净粘性选路（自动避开港/澳/陆 · 防风控）"
+
+msgid "Mainland IP Accel"
+msgstr "大陆网段加速"
+
+msgid "Mainland China IPs bypass the proxy core in firewall for direct kernel forwarding and Flowtable / HWNAT / NSS acceleration"
+msgstr "中国大陆网段已在防火墙层直通内核转发（支持软/硬卸载加速，不占用代理核心 CPU）"
+
+msgid "Full Core Inspection"
+msgstr "核心全量检测"
+
+msgid "Auto-paused kernel bypass to keep L7 protocol inspection active:"
+msgstr "已自动回退为全量核心检测以保障 L7 协议/源设备规则生效："
+
+msgid "AI Anti-Ban Sticky"
+msgstr "AI 粘性防风控"
+
+msgid "AI traffic is pinned to clean non-HK/MO/CN outbounds without cross-region IP hopping"
+msgstr "AI 流量已锁定至非港/澳/陆纯净节点池，仅在节点故障时切换，杜绝跨地区频繁跳 IP 触发封号"
+
+msgid "Zero-Drop Hot Switch"
+msgstr "单核无感热切"
+
+msgid "Verified exit region"
+msgstr "实测落地地区"
+
+msgid "Verified exit region differs from node name"
+msgstr "实测落地地区与节点命名不符"
+
+msgid "Used"
+msgstr "已用"
+
+msgid "Remaining"
+msgstr "剩余"
+
+msgid "Expired"
+msgstr "已过期"
+
+msgid "%d days left"
+msgstr "剩 %d 天"
+
+msgid "Dynamic Auto-Optimal Pools"
+msgstr "动态自动选优节点池"
+
+msgid "Auto Optimal: Hong Kong Pool"
+msgstr "自动选优：香港节点池"
+
+msgid "Auto Optimal: Taiwan Pool"
+msgstr "自动选优：台湾节点池"
+
+msgid "Auto Optimal: Singapore Pool"
+msgstr "自动选优：新加坡节点池"
+
+msgid "Auto Optimal: Japan Pool"
+msgstr "自动选优：日本节点池"
+
+msgid "Auto Optimal: United States Pool"
+msgstr "自动选优：美国节点池"
+
+msgid "Auto Optimal: South Korea Pool"
+msgstr "自动选优：韩国节点池"
+
+msgid "Auto Optimal: Match by Keywords"
+msgstr "自动选优：按关键字动态匹配"
+
+msgid "Dynamic Match Keywords"
+msgstr "动态匹配关键字"
+
+msgid "Match subscription nodes whose remarks contain any keyword (use '|' to separate multiple keywords, e.g. IEPL|专线|家宽). Automatically updates when subscriptions refresh."
+msgstr "自动归集备注中包含任意关键字的可用节点（多个关键字用 | 分隔，如 IEPL|专线|家宽），订阅更新后自动同步节点池。"
+
+msgid "No matching nodes in current pool; automatically falls back to Default Outbound without interrupting traffic"
+msgstr "当前节点列表中暂无匹配该动态池的节点，运行时将自动无感回退至默认出站"
+
+msgid "No match · Fallback Default"
+msgstr "无匹配节点 · 回退默认"
+
+msgid "%d nodes matched"
+msgstr "已匹配 %d 节点"
+
+msgid "External DNS Co-op Mode (AdGuardHome / MosDNS)"
+msgstr "外置 DNS 协同模式（AdGuardHome / MosDNS）"
+
+msgid "Skip port-53 firewall hijacking and system Dnsmasq restarts, exposing PassWall's clean shunted DNS on a fixed local port so AdGuardHome / MosDNS can listen on port 53 and keep real LAN client IPs."
+msgstr "跳过防火墙 53 端口强制劫持与系统 Dnsmasq 重启，将已完成国内外分流与写集合的纯净 DNS 固定暴露在本地端口，方便 AdGuardHome / MosDNS 直接监听 53 端口并保留局域网设备真实客户端 IP。"
+
+msgid "Fixed Shunt DNS Port"
+msgstr "固定分流 DNS 暴露端口"
+
+msgid "Set this local address as the sole upstream DNS in AdGuardHome / MosDNS:"
+msgstr "请将此本地地址设为 AdGuardHome / MosDNS 的唯一上游 DNS："
+
+msgid "Click to copy"
+msgstr "点击复制"
+
+msgid "Transparent Proxy Engine"
+msgstr "透明代理转发引擎"
+
+msgid "Standard Redirect/TProxy offers maximum throughput. Switch to Hybrid TUN for console/PC multiplayer games and overseas ICMP ping without interrupting Mainland IP Acceleration."
+msgstr "标准模式吞吐最高；游戏联机混合模式通过 Sing-Box 虚拟网卡接管海外 UDP 与 ICMP Ping（完美兼容大陆网段加速与主机 Full-Cone 联机）。"
+
+msgid "Standard Mode (TCP Redirect + UDP TProxy · Recommended)"
+msgstr "标准模式（TCP Redirect + UDP TProxy · 推荐）"
+
+msgid "Gaming Hybrid Mode (TCP Redirect + UDP/ICMP Sing-Box TUN)"
+msgstr "游戏联机混合模式（TCP Redirect + UDP/ICMP 虚拟网卡 TUN）"
+
+msgid "Full Virtual NIC Mode (TCP/UDP/ICMP Sing-Box TUN · No TProxy Module Needed)"
+msgstr "全量虚拟网卡模式（TCP/UDP/ICMP Sing-Box TUN · 免 TProxy 内核模块）"
+
+
+msgid "Live Connections"
+msgstr "实时连接"
+
+msgid "Shunt Diagnostics"
+msgstr "分流诊断"
+
+msgid "Active Connections"
+msgstr "活动连接"
+
+msgid "Filter device / domain / rule..."
+msgstr "筛选设备 / 域名 / 规则 / 出站..."
+
+msgid "Resume"
+msgstr "继续刷新"
+
+msgid "Close All Connections"
+msgstr "断开全部连接"
+
+msgid "Source Device"
+msgstr "源设备"
+
+msgid "Destination"
+msgstr "目标地址"
+
+msgid "Matched Rule"
+msgstr "命中规则"
+
+msgid "Outbound"
+msgstr "实际出站"
+
+msgid "Traffic"
+msgstr "上下行流量"
+
+msgid "Disconnect"
+msgstr "断开此连接"
+
+msgid "No active connections matched."
+msgstr "暂无匹配的活动连接。"
+
+msgid "Enter domain, URL, or IP (e.g. chatgpt.com / netflix.com / bilibili.com)"
+msgstr "输入要诊断的域名、完整网址或 IP（如 chatgpt.com / netflix.com / bilibili.com）"
+
+msgid "Diagnose Now"
+msgstr "立即诊断"
+
+msgid "Quick targets"
+msgstr "快捷测试"
+
+msgid "Diagnosing routing, DNS resolution, and outbound connectivity..."
+msgstr "正在推演分流规则并实测本地 DNS 解析与出站连通性..."
+
+msgid "Please enter a domain name, URL, or IP address."
+msgstr "请输入要测试的域名、网址或 IP 地址。"
+
+msgid "Mainland China Domestic Fallback"
+msgstr "国内域名默认直连兜底"
+
+msgid "Mainland China IP (chnroute)"
+msgstr "中国大陆网段 (chnroute)"
+
+msgid "Overseas / Non-CN IP"
+msgstr "海外 / 非大陆公网 IP"
+
+msgid "Not resolved"
+msgstr "未解析"
+
+msgid "No DNS record / Service stopped"
+msgstr "无解析结果或服务未启动"
+
+msgid "Timeout / Non-HTTPS Port"
+msgstr "连接超时或目标未开放 HTTPS"
+
+msgid "IP Classification"
+msgstr "IP 归属与加速状态"
+
+msgid "Target Outbound & TLS Handshake"
+msgstr "目标出站与端到端握手"

@@ -216,7 +216,7 @@ resolve_effective_dot_doq() {
 run_singbox() {
 	local flag type node redir_port tcp_proxy_way socks_address socks_port socks_username socks_password http_address http_port http_username http_password
 	local dns_listen_port direct_dns_listen_port direct_dns_query_strategy direct_dns_port direct_dns_udp_server direct_dns_tcp_server direct_dns_doh direct_dns_http3 bootstrap_dns_server remote_dns_protocol remote_dns_udp_server remote_dns_tcp_server remote_dns_doh remote_dns_client_ip remote_fakedns remote_dns_query_strategy remote_rewrite_ttl dns_cache dns_socks_address dns_socks_port
-	local loglevel log_file config_file server_host server_port no_run use_proxy_list use_gfw_list chn_list tcp_proxy_drop_ports udp_proxy_drop_ports run_in_global
+	local loglevel log_file config_file server_host server_port no_run use_proxy_list use_gfw_list chn_list tcp_proxy_drop_ports udp_proxy_drop_ports run_in_global tun_mode
 	eval_set_val "$@"
 	[ -z "$type" ] && {
 		type=$(echo $(config_n_get $node type) | tr 'A-Z' 'a-z')
@@ -245,6 +245,7 @@ run_singbox() {
 	[ -n "$server_port" ] && json_add_string "server_port" "$server_port"
 	[ -n "$redir_port" ] && json_add_string "redir_port" "$redir_port"
 	[ -n "$tcp_proxy_way" ] && json_add_string "tcp_proxy_way" "$tcp_proxy_way"
+	[ -n "$tun_mode" ] && json_add_string "tun_mode" "$tun_mode"
 	[ -z "$socks_username" ] && [ -n "$PW_IN_USER" ] && socks_username="$PW_IN_USER"
 	[ -z "$socks_password" ] && [ -n "$PW_IN_PASS" ] && socks_password="$PW_IN_PASS"
 	[ -z "$http_username" ] && [ -n "$socks_username" ] && http_username="$socks_username"
@@ -916,6 +917,34 @@ start_global() {
 			GLOBAL_CORE_DROP_PORTS=1
 			set_cache_var "GLOBAL_CORE_DROP_PORTS" "1"
 		fi
+		if [ -z "$(get_cache_var "CLASH_API_PORT")" ]; then
+			local _has_capi=$(lua -e "local api = require 'luci.passwall.api'; print(api.singbox_has_clash_api() and '1' or '0')" 2>/dev/null)
+			if [ "$_has_capi" = "1" ]; then
+				local _capi_port=$(get_new_port 19090 tcp)
+				if [ -n "$_capi_port" ]; then
+					local _capi_sec=$(head -c 24 /dev/urandom 2>/dev/null | md5sum 2>/dev/null | awk '{print substr($1,1,16)}')
+					[ -z "$_capi_sec" ] && _capi_sec="psw$(date +%s)$$"
+					printf '%s' "$_capi_sec" > "${TMP_PATH}/clash_api.secret"
+					chmod 600 "${TMP_PATH}/clash_api.secret" 2>/dev/null
+					set_cache_var "CLASH_API_PORT" "$_capi_port"
+				fi
+			fi
+		fi
+		if [ "$PROXY_ENGINE" = "tun_hybrid" ] || [ "$PROXY_ENGINE" = "tun_full" ]; then
+			if [ -c /dev/net/tun ]; then
+				_args="${_args} tun_mode=${PROXY_ENGINE}"
+				set_cache_var "ACTIVE_TUN_MODE" "${PROXY_ENGINE}"
+				if [ "$PROXY_ENGINE" = "tun_full" ]; then
+					echolog "  - 透明代理引擎：已启用 Sing-Box 全量虚拟网卡模式 (psw-tun: TCP/UDP/ICMP)"
+				else
+					echolog "  - 透明代理引擎：已启用游戏联机混合模式 (TCP Redirect + psw-tun: UDP/ICMP)"
+				fi
+			else
+				PROXY_ENGINE="standard"
+				set_cache_var "PROXY_ENGINE" "standard"
+				echolog "  * 透明代理引擎：未检测到 /dev/net/tun (kmod-tun)，已自动回退至标准 Redirect/TProxy 模式"
+			fi
+		fi
 		run_singbox flag=$_flag node=$NODE redir_port=$REDIR_PORT tcp_proxy_way=$TCP_PROXY_WAY config_file=$config_file log_file=$log_file ${_args}
 	;;
 	xray)
@@ -1173,19 +1202,63 @@ start_failover() {
 
 	local fo_port=$(get_new_port 1078 tcp,udp)
 	[ -n "$fo_port" ] && set_cache_var "reserved_socks_port_${fo_port}" "1"
+
+	local use_clash_api=0
+	if [ -n "$SINGBOX_BIN" ]; then
+		local g_type=$(echo $(config_n_get "$NODE" type) | tr 'A-Z' 'a-z')
+		local can_sb_global=0
+		if [ "$proto" = "_shunt" ] && [ "$g_type" = "sing-box" ]; then
+			can_sb_global=1
+		elif [ "$target_mode" = "global" ] && { [ "$g_type" = "sing-box" ] || { [ "$g_type" = "socks" ] && [ "$DNS_MODE" = "sing-box" ]; }; }; then
+			can_sb_global=1
+		fi
+		if [ "$can_sb_global" = "1" ] && $SINGBOX_BIN version 2>/dev/null | grep -q "with_clash_api"; then
+			use_clash_api=1
+			set_cache_var "SINGBOX_CLASH_API" "1"
+		fi
+	fi
+
 	set_cache_var "FAILOVER_ACTIVE" "1"
 	set_cache_var "FAILOVER_PORT" "$fo_port"
 	set_cache_var "FAILOVER_TARGET" "$target_mode"
 	if [ "$target_mode" = "shunt" ]; then
 		set_cache_var "FAILOVER_SHUNT_NODE" "$NODE"
-	else
-		NODE="socks_failover"
 	fi
 
 	local log_file="socks_failover.log"
 	[ "$(config_n_get @global[0] log_node 0)" = "0" ] && log_file=""
 	local strat_txt="主备容灾"
 	[ "$fo_strategy" = "optimal" ] && strat_txt="延迟优选 + 故障自愈"
+
+	if [ "$use_clash_api" = "1" ]; then
+		local api_port=$(get_new_port 19090 tcp)
+		if [ -n "$api_port" ]; then
+			set_cache_var "reserved_socks_port_${api_port}" "1"
+			local api_secret=$(head -c 24 /dev/urandom 2>/dev/null | md5sum | awk '{print $1}')
+			[ -z "$api_secret" ] && api_secret="psw$(date +%s)$$"
+			printf '%s' "$api_secret" > "${TMP_PATH}/clash_api.secret"
+			chmod 600 "${TMP_PATH}/clash_api.secret" 2>/dev/null
+			set_cache_var "FAILOVER_BACKEND" "clash_api"
+			set_cache_var "CLASH_API_PORT" "$api_port"
+			set_cache_var "socks_failover" "$main_node"
+			if [ "$target_mode" = "global" ]; then
+				NODE="$main_node"
+			fi
+			local init_native=$(lua -e "local api = require 'luci.passwall.api'; print(api.is_singbox_native_node(api.uci_get_c('$main_node')) and '1' or '0')" 2>/dev/null)
+			if [ "$init_native" != "1" ]; then
+				NO_REC_PROCESS=1 $APP_PATH/app.sh run_socks flag=socks_failover node=$main_node bind=127.0.0.1 socks_port=$fo_port config_file=socks_failover.json log_file=$log_file
+			fi
+			echolog "启动智能优选守护（${strat_txt} · 单核零断流热切）：初始节点 [$(config_n_get "$main_node" remarks)]"
+			$APP_PATH/socks_auto_switch.sh socks_failover > /dev/null 2>&1 &
+			echo "$!" > "${TMP_PATH}/socks_auto_switch_socks_failover.pid"
+			return
+		fi
+	fi
+
+	set_cache_var "FAILOVER_BACKEND" "socks"
+	if [ "$target_mode" != "shunt" ]; then
+		NODE="socks_failover"
+	fi
 	echolog "启动智能优选守护（${strat_txt}）：初始节点 [$(config_n_get "$main_node" remarks)]，本地托管端口：$fo_port"
 	NO_REC_PROCESS=1 $APP_PATH/app.sh run_socks flag=socks_failover node=$main_node bind=127.0.0.1 socks_port=$fo_port config_file=socks_failover.json log_file=$log_file
 	set_cache_var "socks_failover" "$main_node"
@@ -1194,12 +1267,88 @@ start_failover() {
 }
 
 socks_node_switch() {
-	local flag new_node manual
+	local flag new_node manual outage
 	eval_set_val "$@"
 	[ -n "$flag" ] && [ -n "$new_node" ] && {
 		(
 			exec 7>"${LOCK_PATH}/${CONFIG}_socks_switch_${flag}.lock"
 			flock -x -w 20 7 || exit 1
+
+			if [ "$flag" = "socks_failover" ] && [ "$(get_cache_var "FAILOVER_BACKEND")" = "clash_api" ]; then
+				local api_port=$(get_cache_var "CLASH_API_PORT")
+				local api_secret=""
+				[ -r "${TMP_PATH}/clash_api.secret" ] && api_secret=$(cat "${TMP_PATH}/clash_api.secret" 2>/dev/null)
+				local prev_node=$(get_cache_var "socks_failover")
+				if [ -n "$api_port" ] && [ "$(check_port_exists "$api_port" tcp)" != "0" ]; then
+					local _use_tables=$(get_cache_var "USE_TABLES")
+					if [ -n "$_use_tables" ]; then
+						local _nhost=$(config_n_get "$new_node" address)
+						local _ndhost=$(config_n_get "$new_node" download_address)
+						[ -n "$_nhost$_ndhost" ] && ( . "$APP_PATH/${_use_tables}.sh"; filter_vps_addr $_nhost $_ndhost ) >/dev/null 2>&1 7>&- &
+					fi
+					local is_in_api=0
+					[ -f "${TMP_PATH}/clash_api_nodes.list" ] && grep -Fxq "$new_node" "${TMP_PATH}/clash_api_nodes.list" 2>/dev/null && is_in_api=1
+
+					local target_sel_tag="psw-smart-ext"
+					if [ "$is_in_api" = "1" ]; then
+						target_sel_tag="psw-fo-${new_node}"
+						busybox pgrep -af "$TMP_BIN_PATH" | awk -v P1="socks_failover" 'BEGIN{IGNORECASE=1}$0~P1 && !/acl\/|acl_/{print $1}' | xargs -r kill -9 >/dev/null 2>&1
+						rm -rf "$TMP_PATH/socks_failover"*.json "$TMP_PATH/socks_failover"*.log 2>/dev/null
+					else
+						local fo_port=$(get_cache_var "FAILOVER_PORT")
+						busybox pgrep -af "$TMP_BIN_PATH" | awk -v P1="socks_failover" 'BEGIN{IGNORECASE=1}$0~P1 && !/acl\/|acl_/{print $1}' | xargs -r kill -9 >/dev/null 2>&1
+						rm -rf "$TMP_PATH/socks_failover"*.json "$TMP_PATH/socks_failover"*.log 2>/dev/null
+						local fo_log="socks_failover.log"
+						[ "$(config_n_get @global[0] log_node 0)" = "0" ] && fo_log=""
+						LOG_FILE="/dev/null" run_socks flag=socks_failover node=$new_node bind=127.0.0.1 socks_port=$fo_port config_file=socks_failover.json log_file=$fo_log 7>&-
+						local w_ext=0
+						while [ "$w_ext" -lt 10 ]; do
+							[ "$(check_port_exists "$fo_port" tcp)" != "0" ] && break
+							sleep 0.25 2>/dev/null || sleep 1
+							w_ext=$((w_ext + 1))
+						done
+						[ "$(check_port_exists "$fo_port" tcp)" = "0" ] && exit 1
+					fi
+
+					local put_code
+					if [ -n "$api_secret" ]; then
+						put_code=$(/usr/bin/curl -s -o /dev/null -w "%{http_code}" --connect-timeout 2 --max-time 4 -X PUT \
+							-H "Authorization: Bearer ${api_secret}" -H "Content-Type: application/json" \
+							-d "{\"name\":\"${target_sel_tag}\"}" "http://127.0.0.1:${api_port}/proxies/psw-smart" 2>/dev/null 7>&-)
+					else
+						put_code=$(/usr/bin/curl -s -o /dev/null -w "%{http_code}" --connect-timeout 2 --max-time 4 -X PUT \
+							-H "Content-Type: application/json" \
+							-d "{\"name\":\"${target_sel_tag}\"}" "http://127.0.0.1:${api_port}/proxies/psw-smart" 2>/dev/null 7>&-)
+					fi
+
+					if [ "$put_code" = "204" ] || [ "$put_code" = "200" ]; then
+						if [ "$outage" = "1" ] && [ -n "$prev_node" ] && [ "$prev_node" != "$new_node" ]; then
+							lua -e "
+								local jsonc = require 'luci.jsonc'
+								local port, sec, pnode = '$api_port', '$api_secret', 'psw-fo-$prev_node'
+								local hdr = (sec ~= '') and ('-H \"Authorization: Bearer ' .. sec .. '\" ') or ''
+								local raw = io.popen('/usr/bin/curl -fsS --max-time 2 ' .. hdr .. 'http://127.0.0.1:' .. port .. '/connections 2>/dev/null'):read('*a')
+								local data = raw and jsonc.parse(raw)
+								if data and type(data.connections) == 'table' then
+									for _, c in ipairs(data.connections) do
+										if c.id and type(c.chains) == 'table' then
+											for _, ch in ipairs(c.chains) do
+												if ch == pnode or ch == 'psw-smart-ext' then
+													os.execute('/usr/bin/curl -fsS --max-time 1 -X DELETE ' .. hdr .. 'http://127.0.0.1:' .. port .. '/connections/' .. tostring(c.id) .. ' >/dev/null 2>&1')
+													break
+												end
+											end
+										end
+									end
+								end
+							" >/dev/null 2>&1 7>&- &
+						fi
+						set_cache_var "socks_failover" "$new_node"
+						[ "$manual" = "1" ] && date +%s > "${TMP_PATH}/socks_auto_switch_${flag}.manual_ts" 2>/dev/null
+						exit 0
+					fi
+				fi
+			fi
 			local suffix filename waited=0
 			busybox pgrep -af "$TMP_BIN_PATH" | awk -v P1="${flag}" 'BEGIN{IGNORECASE=1}$0~P1 && !/acl\/|acl_/{print $1}' | xargs -r kill -9 >/dev/null 2>&1
 			for suffix in "" "+http" "_http"; do
@@ -1704,7 +1853,25 @@ start_dns() {
 
 	local DNSMASQ_TUN_DNS=$(normalize_dns $TUN_DNS 53)
 	local RUN_NEW_DNSMASQ=${DNS_REDIRECT}
-	if [ "${RUN_NEW_DNSMASQ}" = "0" ]; then
+	if [ "${DNS_COOP_ENABLE}" = "1" ]; then
+		local _coop_req="${DNS_COOP_PORT:-1153}"
+		if [ "$(check_port_exists "$_coop_req" tcp,udp)" = "0" ]; then
+			GLOBAL_DNSMASQ_PORT="$_coop_req"
+		else
+			GLOBAL_DNSMASQ_PORT=$(get_new_port "$_coop_req" tcp,udp)
+			echolog "  * 外置 DNS 协同：指定端口 [${_coop_req}] 已被占用，已自动顺延至空闲端口 [127.0.0.1:${GLOBAL_DNSMASQ_PORT}]"
+		fi
+		GLOBAL_DNSMASQ_CONF=${GLOBAL_ACL_PATH}/dnsmasq.conf
+		GLOBAL_DNSMASQ_CONF_PATH=${GLOBAL_ACL_PATH}/dnsmasq.d
+		lua $APP_PATH/helper_dnsmasq.lua add_rule -FLAG "default" -TMP_DNSMASQ_PATH "${GLOBAL_DNSMASQ_CONF_PATH}" -DNSMASQ_CONF_FILE "${GLOBAL_DNSMASQ_CONF}" \
+			-LISTEN_PORT "${GLOBAL_DNSMASQ_PORT}" -DEFAULT_DNS "${DEFAULT_DNS}" -TUN_DNS "${DNSMASQ_TUN_DNS}" -CHINADNS_DNS "${china_ng_listen:-0}"
+		ln_run "$(first_type dnsmasq)" "dnsmasq_default" "/dev/null" -C ${GLOBAL_DNSMASQ_CONF} -x ${GLOBAL_ACL_PATH}/dnsmasq.pid
+		set_cache_var "ACL_default_dns_port" "${GLOBAL_DNSMASQ_PORT}"
+		set_cache_var "DNS_COOP_ACTIVE_PORT" "${GLOBAL_DNSMASQ_PORT}"
+		DNS_REDIRECT_PORT=${GLOBAL_DNSMASQ_PORT}
+		echolog "  - 外置 DNS 协同模式已就绪：已跳过 53 端口劫持与系统 Dnsmasq 重启，固定分流上游监听于 [127.0.0.1:${GLOBAL_DNSMASQ_PORT}]"
+		$APP_PATH/lease2hosts.sh > /dev/null 2>&1 &
+	elif [ "${RUN_NEW_DNSMASQ}" = "0" ]; then
 		lua $APP_PATH/helper_dnsmasq.lua stretch
 		lua $APP_PATH/helper_dnsmasq.lua add_rule -FLAG "default" -TMP_DNSMASQ_PATH "${GLOBAL_DNSMASQ_CONF_PATH}" -DNSMASQ_CONF_FILE "${GLOBAL_DNSMASQ_CONF}" \
 			-DEFAULT_DNS "${DEFAULT_DNS}" -TUN_DNS "${DNSMASQ_TUN_DNS}" -CHINADNS_DNS "${china_ng_listen:-0}"
@@ -2346,7 +2513,7 @@ start() {
 		if ! has_explicit_sysctl_one "net.bridge.bridge-nf-call-iptables"; then
 			sysctl -w net.bridge.bridge-nf-call-iptables=0 >/dev/null 2>&1
 		fi
-		if [ "$PROXY_IPV6" = "1" ] && ! has_explicit_sysctl_one "net.bridge.bridge-nf-call-ip6tables"; then
+		if { [ "$PROXY_IPV6" = "1" ] || [ "${IPV6_LEAK_GUARD:-0}" = "1" ]; } && ! has_explicit_sysctl_one "net.bridge.bridge-nf-call-ip6tables"; then
 			sysctl -w net.bridge.bridge-nf-call-ip6tables=0 >/dev/null 2>&1
 		fi
 	fi
@@ -2447,11 +2614,21 @@ get_config() {
 	set_cache_var SOCKS_ENABLED $SOCKS_ENABLED
 
 	PROXY_IPV6=$(config_n_get @global_forwarding[0] ipv6_tproxy 0)
+	IPV6_LEAK_GUARD=$(config_n_get @global_forwarding[0] ipv6_leak_guard 1)
+	WEBRTC_LEAK_GUARD=$(config_n_get @global_forwarding[0] webrtc_leak_guard 1)
+	SIMPLE_KERNEL_BYPASS=0
 	if [ "$PROXY_IPV6" = "1" ]; then
 		TCP_PROXY_WAY="tproxy"
+		IPV6_LEAK_GUARD=0
 	else
 		TCP_PROXY_WAY="redirect"
 	fi
+	if is_returnhome_mode; then
+		IPV6_LEAK_GUARD=0
+		WEBRTC_LEAK_GUARD=0
+	fi
+	set_cache_var "IPV6_LEAK_GUARD" "$IPV6_LEAK_GUARD"
+	set_cache_var "WEBRTC_LEAK_GUARD" "$WEBRTC_LEAK_GUARD"
 	TCP_REDIR_PORTS=$(config_n_get @global_forwarding[0] tcp_redir_ports '80,443')
 	UDP_REDIR_PORTS=$(config_n_get @global_forwarding[0] udp_redir_ports '1:65535')
 	TCP_NO_REDIR_PORTS=$(config_n_get @global_forwarding[0] tcp_no_redir_ports 'disable')
@@ -2562,7 +2739,25 @@ get_config() {
 			LOCALHOST_UDP_PROXY_MODE="proxy"
 		}
 		SIMPLE_DNS_PASSTHROUGH=1
+		local _kb_res=$(lua -e "local s = require 'luci.passwall.util_simple_shunt'; local ok, r = s.check_kernel_bypass_safety('$NODE'); print((ok and '1|' or '0|') .. tostring(r or ''))" 2>/dev/null)
+		local _kb_ok="${_kb_res%%|*}"
+		local _kb_reason="${_kb_res#*|}"
+		if [ "$_kb_ok" = "1" ]; then
+			SIMPLE_KERNEL_BYPASS=1
+			echolog "  - 大陆网段加速：已启用国内网段防火墙内核直通（免进代理核心，释放内核转发与软/硬卸载性能）"
+		else
+			case "$_kb_reason" in
+				l7_rule:*)
+					echolog "  - 大陆网段加速：检测到 L7 协议嗅探规则 [${_kb_reason#l7_rule:}]，已自动交由核心全量检测以保障规则生效"
+				;;
+				source_rule:*)
+					echolog "  - 大陆网段加速：检测到按源设备代理规则 [${_kb_reason#source_rule:}] 未开启 FakeDNS，已自动交由核心全量分流"
+				;;
+			esac
+		fi
 	fi
+	set_cache_var "SIMPLE_KERNEL_BYPASS" "$SIMPLE_KERNEL_BYPASS"
+	set_cache_var "SIMPLE_KERNEL_BYPASS_REASON" "${_kb_reason:-off}"
 	if [ "$SIMPLE_DNS_PASSTHROUGH" = "1" ]; then
 		set_cache_var "GLOBAL_DNS_BACKEND" "passthrough"
 	else
@@ -2570,6 +2765,20 @@ get_config() {
 	fi
 	FILTER_PROXY_IPV6=$(config_n_get @global[0] filter_proxy_ipv6 1)
 	DNS_REDIRECT=$(config_n_get @global[0] dns_redirect 1)
+	DNS_COOP_ENABLE=$(config_n_get @global[0] dns_coop_enable 0)
+	DNS_COOP_PORT=$(config_n_get @global[0] dns_coop_port 1153)
+	PROXY_ENGINE=$(config_n_get @global_forwarding[0] proxy_engine standard)
+	if [ "$PROXY_ENGINE" = "tun_hybrid" ] || [ "$PROXY_ENGINE" = "tun_full" ]; then
+		local _g_ntype=$(echo $(config_n_get "$NODE" type) | tr 'A-Z' 'a-z')
+		if [ ! -c /dev/net/tun ] || { [ -n "$NODE" ] && [ "$_g_ntype" != "sing-box" ]; }; then
+			[ -n "$NODE" ] && [ "$ENABLED_DEFAULT_ACL" = "1" ] && echolog "  * 透明代理引擎：当前主节点核心非 Sing-Box 或缺少 /dev/net/tun，自动回退至标准模式"
+			PROXY_ENGINE="standard"
+		elif [ "$PROXY_ENGINE" = "tun_full" ]; then
+			TCP_PROXY_WAY="tproxy"
+		fi
+	fi
+	set_cache_var "DNS_COOP_ENABLE" "$DNS_COOP_ENABLE"
+	set_cache_var "PROXY_ENGINE" "$PROXY_ENGINE"
 
 	REDIRECT_LIST="socks ssr sing-box xray naiveproxy hysteria2"
 	TPROXY_LIST="socks ssr sing-box xray hysteria2"

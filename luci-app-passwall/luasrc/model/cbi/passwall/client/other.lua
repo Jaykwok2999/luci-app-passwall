@@ -230,6 +230,22 @@ o.description = "<ul>"
 o = s_global:taboption("adv", Flag, "dns_redirect", translate("DNS Redirect"), translate("Force special DNS server to need proxy devices."))
 o.default = "1"
 o.rmempty = false
+o:depends("dns_coop_enable", false)
+
+o = s_global:taboption("adv", Flag, "dns_coop_enable", translate("External DNS Co-op Mode (AdGuardHome / MosDNS)"),
+	translate("Skip port-53 firewall hijacking and system Dnsmasq restarts, exposing PassWall's clean shunted DNS on a fixed local port so AdGuardHome / MosDNS can listen on port 53 and keep real LAN client IPs."))
+o.default = "0"
+o.rmempty = false
+
+local active_coop_p = api.get_cache_var("DNS_COOP_ACTIVE_PORT") or m:get("@global[0]", "dns_coop_port") or "1153"
+o = s_global:taboption("adv", Value, "dns_coop_port", translate("Fixed Shunt DNS Port"),
+	translate("Set this local address as the sole upstream DNS in AdGuardHome / MosDNS:") .. string.format(
+		[[ <code style="padding:2px 6px;border-radius:4px;cursor:pointer;font-weight:600;" title="%s" onclick="navigator.clipboard&&navigator.clipboard.writeText('127.0.0.1:%s');this.textContent='✓ 127.0.0.1:%s';">127.0.0.1:%s</code>]],
+		xml.pcdata(translate("Click to copy")), xml.pcdata(active_coop_p), xml.pcdata(active_coop_p), xml.pcdata(active_coop_p)))
+o.datatype = "port"
+o.default = "1153"
+o.placeholder = "1153"
+o:depends("dns_coop_enable", true)
 
 if has_singbox or has_xray then
 	o = s_global:taboption("adv", Value, "remote_dns_client_ip", translate("EDNS Client Subnet"))
@@ -471,6 +487,32 @@ if has_tproxy and has_ipv6_tproxy then
 	o.default = 0
 	o.rmempty = false
 end
+
+if not api.is_returnhome_mode() then
+	o = s:option(Flag, "ipv6_leak_guard", translate("Dual-Stack Overseas IPv6 Leak Guard"),
+		translate("When IPv6 TProxy is off, keep domestic IPv6 direct at full speed while rejecting unproxied overseas IPv6 so clients fall back to proxied IPv4 in <1ms without leaking your real ISP location."))
+	o.default = "1"
+	o.rmempty = false
+	if has_tproxy and has_ipv6_tproxy then
+		o:depends("ipv6_tproxy", false)
+	end
+
+	o = s:option(Flag, "webrtc_leak_guard", translate("WebRTC Real-IP Leak Protection"),
+		translate("Prevent overseas web pages from discovering your real domestic WAN IP via public STUN servers, without interrupting voice or video calls."))
+	o.default = "1"
+	o.rmempty = false
+end
+
+if has_singbox and fs.access("/dev/net/tun") then
+	o = s:option(ListValue, "proxy_engine", translate("Transparent Proxy Engine"),
+		translate("Standard Redirect/TProxy offers maximum throughput. Switch to Hybrid TUN for console/PC multiplayer games and overseas ICMP ping without interrupting Mainland IP Acceleration."))
+	o:value("standard", translate("Standard Mode (TCP Redirect + UDP TProxy · Recommended)"))
+	o:value("tun_hybrid", translate("Gaming Hybrid Mode (TCP Redirect + UDP/ICMP Sing-Box TUN)"))
+	o:value("tun_full", translate("Full Virtual NIC Mode (TCP/UDP/ICMP Sing-Box TUN · No TProxy Module Needed)"))
+	o.default = "standard"
+	o.rmempty = false
+end
+
 
 
 -- B. Mounted into `core` Tab: Sing-Box & Xray Settings
@@ -976,7 +1018,7 @@ o.cfgvalue = function(t, n)
 		local eff_lbl = ""
 		if api.get_cache_var("ENABLED_DEFAULT_ACL") == "1" then
 			local g_run = api.get_cache_var("ACL_GLOBAL_node") or m:get("@global[0]", "node") or ""
-			if g_run == "socks_failover" then
+			if g_run == "socks_failover" or (api.get_cache_var("FAILOVER_ACTIVE") == "1" and api.get_cache_var("FAILOVER_TARGET") == "global") then
 				local fo_act = api.get_cache_var("socks_failover") or api.get_cache_var("FAILOVER_MAIN_NODE") or ""
 				local fo_sec = (fo_act ~= "") and m:get(fo_act) or nil
 				local fo_rmk = (fo_sec and (fo_sec.remarks or api.get_node_remarks(fo_sec))) or fo_act
