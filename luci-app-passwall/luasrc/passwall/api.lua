@@ -40,21 +40,61 @@ function is_old_uci()
 	return sys.call("grep -E 'require[ \t]*\"uci\"' /usr/lib/lua/luci/model/uci.lua >/dev/null 2>&1") == 0
 end
 
+SINGLETON_STYPES = {
+	global = true,
+	global_other = true,
+	global_delay = true,
+	global_forwarding = true,
+	global_singbox = true,
+	global_xray = true,
+	global_rules = true,
+	global_subscribe = true,
+	global_app = true,
+}
+
+function resolve_uci_section(cursor, config, section, create_if_missing)
+	if type(section) ~= "string" or section:sub(1, 1) ~= "@" then
+		return section
+	end
+	local stype, idx_s = section:match("^@([%w_]+)%[(%d+)%]$")
+	if not stype then
+		return section
+	end
+	local target_idx = tonumber(idx_s) or 0
+	local cur = cursor or uci
+	local found = nil
+	local i = 0
+	cur:foreach(config, stype, function(s)
+		if i == target_idx then
+			found = s[".name"]
+			return false
+		end
+		i = i + 1
+	end)
+	if not found and create_if_missing and target_idx == 0 and SINGLETON_STYPES[stype] then
+		found = cur:add(config, stype)
+	end
+	return found or section
+end
+
 function uci_del(config, section, option)
+	local real_sec = resolve_uci_section(uci, config, section, false)
 	if option then
-		return uci:delete(config, section, option)
+		return uci:delete(config, real_sec, option)
 	else
-		return uci:delete(config, section)
+		return uci:delete(config, real_sec)
 	end
 end
 
 function uci_get(config, section, option)
 	if not section then
 		return uci:get_all(config)
-	elseif option then
-		return uci:get(config, section, option) or nil
+	end
+	local real_sec = resolve_uci_section(uci, config, section, false)
+	if option then
+		return uci:get(config, real_sec, option) or nil
 	else
-		return uci:get_all(config, section)
+		return uci:get_all(config, real_sec)
 	end
 end
 
@@ -63,14 +103,15 @@ function uci_set(config, section, option, value)
 		value = value .. ""
 	end
 	if #value > 0 then
+		local real_sec = resolve_uci_section(uci, config, section, true)
 		if option then
 			if type(value) == "table" then
-				return uci:set_list(config, section, option, value)
+				return uci:set_list(config, real_sec, option, value)
 			else
-				return uci:set(config, section, option, value)
+				return uci:set(config, real_sec, option, value)
 			end
 		else
-			return uci:set(config, section, value)
+			return uci:set(config, real_sec, value)
 		end
 	else
 		return uci_del(config, section, option)
@@ -135,6 +176,135 @@ function uci_save_s(commit, apply)
 	return uci_save(uci, s_config, commit, apply)
 end
 
+local _uci_commit_seq = 0
+
+function count_uci_changes(cursor)
+	if not cursor then cursor = uci end
+	local ok, all_ch = pcall(function() return cursor:changes() end)
+	if not ok or type(all_ch) ~= "table" then return 0 end
+	local total = 0
+	for _, pkg_ch in pairs(all_ch) do
+		if type(pkg_ch) == "table" then
+			if pkg_ch[1] ~= nil then
+				total = total + #pkg_ch
+			else
+				for _, sec_ch in pairs(pkg_ch) do
+					if type(sec_ch) == "table" then
+						for _ in pairs(sec_ch) do total = total + 1 end
+					else
+						total = total + 1
+					end
+				end
+			end
+		end
+	end
+	return total
+end
+
+function uci_commit_without_procd(cursor, config)
+	if not cursor then cursor = uci end
+	if not config or config == "" then config = c_config end
+
+	local tuples = {}
+	local ok_ch, raw_ch = pcall(function() return cursor:changes(config) end)
+	if ok_ch and type(raw_ch) == "table" then
+		if type(raw_ch[1]) == "table" and type(raw_ch[1][1]) == "string" then
+			tuples = raw_ch
+		elseif type(raw_ch[config]) == "table" and type(raw_ch[config][1]) == "table" and type(raw_ch[config][1][1]) == "string" then
+			tuples = raw_ch[config]
+		end
+	end
+
+	local q_cfg = util.shellquote(tostring(config))
+	local lock_file = LOCK_PREFIX .. "_uci_commit.lock"
+	local q_lock = util.shellquote(lock_file)
+
+	if #tuples > 0 then
+		-- Clear rpcd's session delta (/var/run/rpcd/uci-<ses>/<config>) BEFORE replaying
+		-- into /tmp/.uci/<config> so LuCI shows 0 unsaved changes and CLI list-add never duplicates.
+		pcall(function() cursor:revert(config) end)
+
+		local cmds = { "uci -q revert " .. q_cfg }
+		local anon_vars = {}
+		local anon_idx = 0
+
+		local function fmt_sec_expr(sec, suffix)
+			local av = anon_vars[sec]
+			if av then
+				return util.shellquote(tostring(config) .. ".") .. '"$' .. av .. '"' .. util.shellquote(suffix or "")
+			end
+			return util.shellquote(tostring(config) .. "." .. tostring(sec) .. (suffix or ""))
+		end
+
+		for _, t in ipairs(tuples) do
+			local cmd, sec, a3, a4 = t[1], t[2], t[3], t[4]
+			if type(cmd) == "string" and type(sec) == "string" and sec ~= "" then
+				if cmd == "add" and type(a3) == "string" and a3 ~= "" then
+					anon_idx = anon_idx + 1
+					local vname = "_psw_s" .. tostring(anon_idx)
+					anon_vars[sec] = vname
+					cmds[#cmds + 1] = vname .. "=$(uci -q add " .. q_cfg .. " " .. util.shellquote(a3) .. ")"
+				elseif cmd == "set" then
+					if a4 ~= nil then
+						cmds[#cmds + 1] = "uci -q set " .. fmt_sec_expr(sec, "." .. tostring(a3) .. "=" .. tostring(a4))
+					elseif a3 ~= nil then
+						cmds[#cmds + 1] = "uci -q set " .. fmt_sec_expr(sec, "=" .. tostring(a3))
+					end
+				elseif cmd == "remove" then
+					if a3 ~= nil and a3 ~= "" then
+						cmds[#cmds + 1] = "uci -q delete " .. fmt_sec_expr(sec, "." .. tostring(a3))
+					else
+						cmds[#cmds + 1] = "uci -q delete " .. fmt_sec_expr(sec, "")
+					end
+				elseif cmd == "list-add" and a3 ~= nil and a4 ~= nil then
+					cmds[#cmds + 1] = "uci -q add_list " .. fmt_sec_expr(sec, "." .. tostring(a3) .. "=" .. tostring(a4))
+				elseif cmd == "list-del" and a3 ~= nil then
+					if a4 ~= nil then
+						cmds[#cmds + 1] = "uci -q del_list " .. fmt_sec_expr(sec, "." .. tostring(a3) .. "=" .. tostring(a4))
+					else
+						cmds[#cmds + 1] = "uci -q delete " .. fmt_sec_expr(sec, "." .. tostring(a3))
+					end
+				elseif cmd == "order" then
+					local pos = tonumber(a4 or a3)
+					if pos then
+						cmds[#cmds + 1] = "uci -q reorder " .. fmt_sec_expr(sec, "=" .. tostring(pos))
+					end
+				elseif cmd == "rename" and a3 ~= nil then
+					if a4 ~= nil then
+						cmds[#cmds + 1] = "uci -q rename " .. fmt_sec_expr(sec, "." .. tostring(a3) .. "=" .. tostring(a4))
+					else
+						cmds[#cmds + 1] = "uci -q rename " .. fmt_sec_expr(sec, "=" .. tostring(a3))
+					end
+				end
+			end
+		end
+		cmds[#cmds + 1] = "uci -q commit " .. q_cfg
+
+		if #cmds > 120 then
+			_uci_commit_seq = _uci_commit_seq + 1
+			local pid = (nixio and nixio.getpid and nixio.getpid()) or math.random(10000, 99999)
+			local tmp_sh = string.format("/tmp/.psw_uci_%s_%d.sh", tostring(pid), _uci_commit_seq)
+			fs.writefile(tmp_sh, table.concat(cmds, "\n") .. "\n")
+			exec_call(string.format(
+				"( if command -v flock >/dev/null 2>&1; then flock -x -w 15 9; fi\n/bin/sh %s ) 9>%s",
+				util.shellquote(tmp_sh), q_lock
+			))
+			pcall(fs.unlink, tmp_sh)
+		else
+			exec_call(string.format(
+				"( if command -v flock >/dev/null 2>&1; then flock -x -w 15 9; fi\n%s ) 9>%s",
+				table.concat(cmds, "\n"), q_lock
+			))
+		end
+	else
+		pcall(function() cursor:revert(config) end)
+		exec_call(string.format(
+			"( if command -v flock >/dev/null 2>&1; then flock -x -w 15 9; fi\nuci -q commit %s ) 9>%s",
+			q_cfg, q_lock
+		))
+	end
+end
+
 function uci_save(cursor, config, commit, apply)
 	if not cursor then cursor = uci end
 	if is_old_uci() then
@@ -142,7 +312,7 @@ function uci_save(cursor, config, commit, apply)
 		if commit then
 			cursor:commit(config)
 			if apply then
-				sys.call("/etc/init.d/" .. config .. " reload > /dev/null 2>&1 &")
+				sys.call("(/etc/init.d/" .. config .. " reload) </dev/null >/dev/null 2>&1 &")
 			end
 		end
 	else
@@ -151,35 +321,132 @@ function uci_save(cursor, config, commit, apply)
 			if apply then
 				cursor:commit(config)
 			else
-				sh_uci_commit(config)
+				uci_commit_without_procd(cursor, config)
 			end
 		end
 	end
 end
 
 function sh_uci_get(config, section, option)
-	local _, val = exec_call(string.format("uci -q get %s.%s.%s", config, section, option))
+	local target = string.format("%s.%s.%s", tostring(config), tostring(section), tostring(option))
+	local _, val = exec_call("uci -q get " .. util.shellquote(target))
 	return val
 end
 
 function sh_uci_set(config, section, option, val, commit)
-	exec_call(string.format("uci -q set %s.%s.%s=\"%s\"", config, section, option, val))
+	if option == nil or option == "" then
+		local expr = string.format("%s.%s=%s", tostring(config), tostring(section), tostring(val or ""))
+		exec_call("uci -q set " .. util.shellquote(expr))
+	elseif type(val) == "table" then
+		local prefix = string.format("%s.%s.%s", tostring(config), tostring(section), tostring(option))
+		local cmds = { "uci -q delete " .. util.shellquote(prefix) }
+		for _, item in ipairs(val) do
+			cmds[#cmds + 1] = "uci -q add_list " .. util.shellquote(prefix .. "=" .. tostring(item))
+		end
+		exec_call(table.concat(cmds, "\n"))
+	else
+		local expr = string.format("%s.%s.%s=%s", tostring(config), tostring(section), tostring(option), tostring(val))
+		exec_call("uci -q set " .. util.shellquote(expr))
+	end
 	if commit then sh_uci_commit(config) end
 end
 
 function sh_uci_del(config, section, option, commit)
-	exec_call(string.format("uci -q delete %s.%s.%s", config, section, option))
+	local target = (option ~= nil and option ~= "")
+		and string.format("%s.%s.%s", tostring(config), tostring(section), tostring(option))
+		or string.format("%s.%s", tostring(config), tostring(section))
+	exec_call("uci -q delete " .. util.shellquote(target))
 	if commit then sh_uci_commit(config) end
 end
 
 function sh_uci_add_list(config, section, option, val, commit)
-	exec_call(string.format("uci -q del_list %s.%s.%s=\"%s\"", config, section, option, val))
-	exec_call(string.format("uci -q add_list %s.%s.%s=\"%s\"", config, section, option, val))
+	local expr = string.format("%s.%s.%s=%s", tostring(config), tostring(section), tostring(option), tostring(val))
+	local q_expr = util.shellquote(expr)
+	exec_call("uci -q del_list " .. q_expr .. "\nuci -q add_list " .. q_expr)
 	if commit then sh_uci_commit(config) end
 end
 
+function sh_uci_reorder(config, section, index, commit)
+	local expr = string.format("%s.%s=%d", tostring(config), tostring(section), tonumber(index) or 0)
+	exec_call("uci -q reorder " .. util.shellquote(expr))
+	if commit then sh_uci_commit(config) end
+end
+
+function sh_uci_add(config, stype, commit)
+	local _, sid = exec_call("uci -q add " .. util.shellquote(tostring(config)) .. " " .. util.shellquote(tostring(stype)))
+	if commit then sh_uci_commit(config) end
+	return trim(sid or "")
+end
+
 function sh_uci_commit(config)
-	exec_call(string.format("uci -q commit %s", config))
+	exec_call("uci -q commit " .. util.shellquote(tostring(config)))
+end
+
+function ensure_singleton_sections(types_list)
+	local list = types_list or { "global", "global_other", "global_delay", "global_forwarding", "global_singbox", "global_xray", "global_app" }
+	local cur = require("luci.model.uci").cursor()
+	local added = false
+	for _, st in ipairs(list) do
+		local exists = false
+		cur:foreach(c_config, st, function()
+			exists = true
+			return false
+		end)
+		if not exists then
+			sh_uci_add(c_config, st, false)
+			added = true
+		end
+	end
+	if added then
+		sh_uci_commit(c_config)
+		uci = require("luci.model.uci").cursor()
+	end
+	return added
+end
+
+function is_main_menu_hidden()
+	local cur = require("luci.model.uci").cursor()
+	local hidden = nil
+	cur:foreach(c_config, "global", function(s)
+		hidden = (s.hide_from_luci == "1")
+		return false
+	end)
+	if hidden == nil then
+		hidden = (trim(sh_uci_get(c_config, "@global[0]", "hide_from_luci") or "") == "1")
+	end
+	return hidden == true
+end
+
+function is_server_menu_visible()
+	local cur = require("luci.model.uci").cursor()
+	if cur:get(s_config, "global", "enable") == "1" then
+		return true
+	end
+	local pinned = nil
+	cur:foreach(c_config, "global_other", function(s)
+		if s.show_server_menu ~= nil then
+			pinned = (s.show_server_menu == "1")
+			return false
+		end
+	end)
+	if pinned == nil then
+		cur:foreach(c_config, "global", function(s)
+			if s.show_server_menu ~= nil then
+				pinned = (s.show_server_menu == "1")
+				return false
+			end
+		end)
+	end
+	if pinned == nil then
+		pinned = (trim(sh_uci_get(c_config, "@global_other[0]", "show_server_menu") or "") == "1")
+	end
+	return pinned == true
+end
+
+function flush_luci_menu_cache()
+	sys.call("rm -rf /tmp/luci-indexcache /tmp/luci-indexcache.* /tmp/luci-modulecache /tmp/luci-modulecache.* >/dev/null 2>&1")
+	sys.call("touch -c /usr/lib/lua/luci/controller/passwall.lua >/dev/null 2>&1")
+	sys.call("( /etc/init.d/rpcd reload || killall -HUP rpcd ) </dev/null >/dev/null 2>&1")
 end
 
 function del_cache_var(key)
@@ -1077,14 +1344,49 @@ function get_random_normal_node(exclude_id)
 	return nil
 end
 
+local _RAND_ALPHANUM = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+local _rand_fallback_seeded = false
+
 function gen_uuid()
-	local uuid = sys.exec("echo -n $(cat /proc/sys/kernel/random/uuid)")
-	return uuid
+	local raw = fs.readfile("/proc/sys/kernel/random/uuid")
+	if raw and raw ~= "" then
+		return trim(raw)
+	end
+	return trim(sys.exec("cat /proc/sys/kernel/random/uuid 2>/dev/null") or "")
 end
 
 function gen_random_char(length)
-	if not length then length = 8 end
-	return sys.exec("echo -n $(head /dev/urandom | tr -dc A-Za-z0-9 | head -c %s)" % length)
+	length = tonumber(length) or 8
+	if length < 1 then length = 8 end
+	local out = {}
+	local f = io.open("/dev/urandom", "rb")
+	if f then
+		while #out < length do
+			local chunk = f:read((length - #out) * 2)
+			if not chunk or #chunk == 0 then break end
+			for i = 1, #chunk do
+				local b = chunk:byte(i)
+				if b < 248 then
+					local idx = (b % 62) + 1
+					out[#out + 1] = _RAND_ALPHANUM:sub(idx, idx)
+					if #out >= length then break end
+				end
+			end
+		end
+		f:close()
+	end
+	if #out < length then
+		if not _rand_fallback_seeded then
+			local addr_seed = tonumber(tostring({}):match("0x(%x+)") or "0", 16) or 0
+			math.randomseed((os.time() + addr_seed) % 2147483647)
+			_rand_fallback_seeded = true
+		end
+		while #out < length do
+			local idx = math.random(1, 62)
+			out[#out + 1] = _RAND_ALPHANUM:sub(idx, idx)
+		end
+	end
+	return table.concat(out)
 end
 
 function chmod_755(file)
@@ -1329,11 +1631,50 @@ local function exec(cmd, args, writer, timeout)
 	end
 end
 
+SINGBOX_MIN_VERSION = "1.14.0"
+
+function normalize_version(ver)
+	return trim(tostring(ver or "")):gsub("^[vV]", "")
+end
+
+function check_singbox_version(ver)
+	if ver == nil then
+		ver = get_app_version("sing-box")
+	end
+	local clean = normalize_version(ver)
+	if clean == "" then
+		return false, ""
+	end
+	return compare_versions(clean, ">=", SINGBOX_MIN_VERSION), clean
+end
+
+function get_singbox_version_alert_html()
+	if not finded_com("sing-box") then
+		return nil
+	end
+	local ok, cur_ver = check_singbox_version()
+	if ok then
+		return nil
+	end
+	local xml = require "luci.xml"
+	local disp_ver = xml.pcdata((cur_ver and cur_ver ~= "") and cur_ver or i18n.translate("Unknown"))
+	return string.format(
+		'<div class="alert-message danger pw-inline-alert">' ..
+		'<div class="pw-alert-body"><b>%s</b>：%s</div>' ..
+		'<div class="pw-alert-actions"><a class="btn cbi-button cbi-button-action important" href="%s" style="text-decoration:none;">%s →</a></div>' ..
+		'</div>',
+		xml.pcdata(i18n.translate("Sing-Box Version Too Low")),
+		xml.pcdata(i18n.translatef("Current Sing-Box version (%s) is below the minimum supported baseline (%s+). Sing-Box startup will abort with an error until upgraded.", disp_ver, SINGBOX_MIN_VERSION)),
+		url("other") .. "?tab=app_update",
+		xml.pcdata(i18n.translate("App Update"))
+	)
+end
+
 function compare_versions(ver1, comp, ver2)
 	local table = table
 
-	if not ver1 then ver1 = "" end
-	if not ver2 then ver2 = "" end
+	ver1 = normalize_version(ver1)
+	ver2 = normalize_version(ver2)
 
 	local av1 = util.split(ver1, "[%.%-]", nil, true)
 	local av2 = util.split(ver2, "[%.%-]", nil, true)
@@ -1599,7 +1940,7 @@ function to_check(arch, app_name)
 	if com[app_name].remote_version_str_replace then
 		remote_version = remote_version:gsub(com[app_name].remote_version_str_replace, "")
 	end
-	local has_update = compare_versions(local_version:match("[^v]+"), "<", remote_version:match("[^v]+"))
+	local has_update = compare_versions(local_version, "<", remote_version)
 --[[
 	if not has_update then
 		return {
@@ -1760,7 +2101,10 @@ function to_extract(app_name, file, subfix)
 			local bin = sys.exec("echo -n $(command -v tar)")
 			if com[app_name].zipped_suffix == "tar.gz" then
 				exec(bin, {"-zxf", file, "-C", tmp_dir}, function(chunk) output[#output + 1] = chunk end)
-				sys.call("/bin/mv -f " .. tmp_dir .. "/*/" .. com[app_name].name:lower() .. " " .. tmp_dir)
+				sys.call("/bin/mv -f " .. tmp_dir .. "/*/" .. com[app_name].name:lower() .. " " .. tmp_dir .. " 2>/dev/null")
+				if app_name == "sing-box" then
+					sys.call("/bin/mv -f " .. tmp_dir .. "/*/libcronet.so " .. tmp_dir .. " 2>/dev/null")
+				end
 			end
 		end
 	end
@@ -1800,12 +2144,28 @@ function to_move(app_name,file)
 		}
 	end
 
+	if app_name == "sing-box" then
+		local sb_ok, sb_ver = check_singbox_version(new_version)
+		if not sb_ok then
+			remove(rm_tmp)
+			return {
+				code = 1,
+				error = i18n.translatef("Sing-Box version %s is too low (minimum required: %s+).", sb_ver ~= "" and sb_ver or new_version, SINGBOX_MIN_VERSION)
+			}
+		end
+	end
+
+	local final_dir = get_final_dir(app_path)
+	local cronet_src = (app_name == "sing-box" and fs.stat(file, "type") == "dir" and fs.access(file .. "/libcronet.so")) and (file .. "/libcronet.so") or nil
+	local cronet_dst = cronet_src and (final_dir:gsub("/+$", "") .. "/libcronet.so") or nil
 	local old_app_size = 0
 	if fs.access(app_path) then
 		old_app_size = get_file_space(app_path)
 	end
-	local new_app_size = get_file_space(bin_path)
-	local final_dir = get_final_dir(app_path)
+	if cronet_dst and fs.access(cronet_dst) then
+		old_app_size = old_app_size + get_file_space(cronet_dst)
+	end
+	local new_app_size = get_file_space(bin_path) + (cronet_src and get_file_space(cronet_src) or 0)
 	local final_dir_free_size = get_free_space(final_dir)
 	if final_dir_free_size > 0 then
 		final_dir_free_size = final_dir_free_size + old_app_size
@@ -1821,10 +2181,16 @@ function to_move(app_name,file)
 	end
 
 	result = exec("/bin/mv", { "-f", bin_path, app_path }, nil, command_timeout) == 0
+	if result and cronet_src and cronet_dst then
+		exec("/bin/mv", { "-f", cronet_src, cronet_dst }, nil, command_timeout)
+	end
+	if app_name == "sing-box" then
+		del_cache_var("SINGBOX_CLASH_API")
+	end
 
 	remove(rm_tmp)
 	if flag == 0 then
-		sys.call("/etc/init.d/passwall restart >/dev/null 2>&1 &")
+		sys.call("(/etc/init.d/passwall restart) </dev/null >/dev/null 2>&1 &")
 	end
 
 	if not result or not fs.access(app_path) then
@@ -1868,6 +2234,9 @@ function set_default_cbi()
 		--Map
 		local Map = cbi.Map
 		local default_init = Map.__init__
+		local default_get = Map.get
+		local default_set = Map.set
+		local default_del = Map.del
 		function Map.__init__(self, config, ...)
 			if not config then config = c_config end
 			default_init(self, config, ...)
@@ -1876,6 +2245,18 @@ function set_default_cbi()
 				self.apply_on_parse = false
 				self.is_js_luci = true
 			end
+		end
+		function Map.get(self, section, option)
+			local real_sec = section and resolve_uci_section(self.uci, self.config, section, false) or section
+			return default_get(self, real_sec, option)
+		end
+		function Map.set(self, section, option, value)
+			local real_sec = section and resolve_uci_section(self.uci, self.config, section, true) or section
+			return default_set(self, real_sec, option, value)
+		end
+		function Map.del(self, section, option)
+			local real_sec = section and resolve_uci_section(self.uci, self.config, section, false) or section
+			return default_del(self, real_sec, option)
 		end
 		function Map.foreach(self, stype, func)
 			self.uci:foreach(self.config, stype, func)
@@ -2888,10 +3269,78 @@ function is_singbox_native_node(sec)
 	return false
 end
 
+function is_singbox_hot_preloadable(sec)
+	if not is_singbox_native_node(sec) then return false end
+	if is_placeholder_node_addr(sec.address) then return false end
+	local proto = (sec.protocol or ""):lower()
+	if proto == "wireguard" or proto == "masque" or proto == "tailscale" then
+		return false
+	end
+	return true
+end
+
+function get_total_ram_mb()
+	local meminfo = fs.readfile("/proc/meminfo") or ""
+	local kb = tonumber(meminfo:match("MemTotal:%s*(%d+)")) or 0
+	if kb <= 0 then return 512 end
+	return math.floor(kb / 1024 + 0.5)
+end
+
+function get_live_switch_candidates(seed_ids, max_count)
+	local ram_mb = get_total_ram_mb()
+	local def_max = (ram_mb <= 256) and 10 or 24
+	max_count = tonumber(max_count) or def_max
+	local rtt_map = read_smart_rtt_map("socks_failover")
+	local out, seen = {}, {}
+
+	local function try_push(nid)
+		if not nid or nid == "" or seen[nid] or #out >= max_count then return end
+		local sec = uci_get_c(nid)
+		if is_singbox_hot_preloadable(sec) then
+			seen[nid] = true
+			out[#out + 1] = nid
+		end
+	end
+
+	if type(seed_ids) == "table" then
+		for _, sid in ipairs(seed_ids) do
+			try_push(sid)
+		end
+	elseif type(seed_ids) == "string" and seed_ids ~= "" then
+		try_push(seed_ids)
+	end
+
+	local scored = {}
+	local idx = 0
+	uci_foreach_c("nodes", function(sec)
+		local nid = sec[".name"]
+		if nid and not seen[nid] and is_singbox_hot_preloadable(sec) then
+			idx = idx + 1
+			local rec = rtt_map[nid]
+			local rtt = (rec and rec.stage ~= "fail" and rec.rtt and rec.rtt > 0) and rec.rtt or 99999
+			local fail_flag = (rec and rec.stage == "fail") and 1 or 0
+			scored[#scored + 1] = { id = nid, idx = idx, rtt = rtt, fail_flag = fail_flag }
+		end
+	end)
+	table.sort(scored, function(a, b)
+		if a.fail_flag ~= b.fail_flag then return a.fail_flag < b.fail_flag end
+		if a.rtt ~= b.rtt then return a.rtt < b.rtt end
+		return a.idx < b.idx
+	end)
+	for _, item in ipairs(scored) do
+		if #out >= max_count then break end
+		try_push(item.id)
+	end
+	return out
+end
+
 function singbox_has_clash_api(bin_path)
-	local cached = get_cache_var("SINGBOX_CLASH_API")
-	if cached == "1" then return true end
-	if cached == "0" then return false end
+	local is_default_bin = (not bin_path or bin_path == "" or bin_path == get_app_path("sing-box"))
+	if is_default_bin then
+		local cached = get_cache_var("SINGBOX_CLASH_API")
+		if cached == "1" then return true end
+		if cached == "0" then return false end
+	end
 	local bin = bin_path
 	if not bin or bin == "" then
 		bin = finded_com("sing-box")
@@ -2899,9 +3348,24 @@ function singbox_has_clash_api(bin_path)
 	if not bin or bin == "" then
 		return false
 	end
-	local out = sys.exec(util.shellquote(bin) .. " version 2>/dev/null") or ""
-	local ok = out:find("with_clash_api", 1, true) ~= nil
-	set_cache_var("SINGBOX_CLASH_API", ok and "1" or "0")
+	local ver = get_app_version("sing-box", bin)
+	if not check_singbox_version(ver) then
+		if is_default_bin then
+			set_cache_var("SINGBOX_CLASH_API", "0")
+		end
+		return false
+	end
+	local tags
+	if is_default_bin then
+		tags = get_singbox_tags()
+	else
+		local _, t = get_bin_version_cache(bin, com["sing-box"].cmd_version, true)
+		tags = t or ""
+	end
+	local ok = (tags or ""):find("with_clash_api", 1, true) ~= nil
+	if is_default_bin then
+		set_cache_var("SINGBOX_CLASH_API", ok and "1" or "0")
+	end
 	return ok
 end
 
