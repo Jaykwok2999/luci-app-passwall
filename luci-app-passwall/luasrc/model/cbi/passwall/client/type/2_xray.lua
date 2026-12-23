@@ -43,8 +43,8 @@ o:value("trojan", translate("Trojan"))
 o:value("wireguard", translate("WireGuard"))
 o:value("hysteria2", translate("Hysteria2"))
 o:value("masque", "MASQUE")
-o:value("_balancing", translate("Balancing"))
-o:value("_iface", translate("Custom Interface"))
+o:value("_balancing", "── " .. translate("Virtual Combo") .. ": " .. translate("Balancing"))
+o:value("_iface", "── " .. translate("Virtual Combo") .. ": " .. translate("Custom Interface"))
 local protocol_val = m:get(s.section, "protocol")
 local formvalue_proto = s.fields["protocol"]:formvalue(s.section)
 if formvalue_proto then
@@ -387,7 +387,7 @@ o.placeholder = "1200"
 o.default = "1200"
 o:depends({ hysteria2_obfs_type = "gecko" })
 
-o = s:option(Value, "hysteria2_up_mbps", translate("Max upload Mbps"))
+o = s:option(Value, "hysteria2_up_mbps", translate("Max upload Mbps"), translate("Leave blank to use BBR anti-loss congestion control by default (recommended for evening ISP UDP QoS); fill a value only to force Brutal fixed-rate sending."))
 o:depends({ protocol = "hysteria2" })
 
 o = s:option(Value, "hysteria2_down_mbps", translate("Max download Mbps"))
@@ -712,10 +712,11 @@ end
 o.write = function(self, section, value)
 	m:set(section, "xhttp_extra", api.base64Encode(value) or "")
 	local success, data = pcall(api.jsonc.parse, value)
-	if success and data then
-		local address = (data.extra and data.extra.downloadSettings and data.extra.downloadSettings.address)
-			or (data.downloadSettings and data.downloadSettings.address)
-		if address and address ~= "" then
+	if success and type(data) == "table" then
+		local ex = data.extra or data.Extra or data
+		local dl = type(ex) == "table" and (ex.downloadSettings or ex.DownloadSettings) or nil
+		local address = type(dl) == "table" and (dl.address or dl.Address) or nil
+		if type(address) == "string" and address ~= "" then
 			address = address:gsub("^%[", ""):gsub("%]$", "")
 			m:set(section, "download_address", address)
 		else
